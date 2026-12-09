@@ -1,0 +1,342 @@
+/**
+ * 冒烟测试:用假 ctx 真跑一遍 `apply()`,验证插件在宿主契约下能立起来。
+ *
+ * 这里**不测业务逻辑**(那是 pure/store 的活),只测契约:
+ * - 三个工具确实注册了
+ * - `system-prompt/assemble` 挂上了,且段带 `order` 与 `interpolate:false`
+ * - `agent/pre-step` 挂上了,`{prepend:true}`
+ * - `agent/pre-step` 返回 reject 时原样透传(不吞决策)
+ * - 记忆正文含 `{{` 不会让整轮炸
+ *
+ * 跑法:`node --test test/plugin.test.mjs`
+ */
+
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+
+/** 造一个够用的假 ctx:记录注册了什么,能手动触发监听器。 */
+function makeCtx() {
+  const tools = new Map()
+  const listeners = []
+  const effects = []
+  /** @type {any[]} 假装打开过的 domain */
+  const domains = []
+
+  const history = []
+  function makeKvTable() {
+    const map = new Map()
+    return {
+      get: (k) => map.get(k),
+      entries: () => [...map.entries()],
+      keys: () => [...map.keys()],
+      get size() {
+        return map.size
+      },
+      put: (k, v) => map.set(k, structuredClone(v)),
+      delete: (k) => map.delete(k),
+      deleteMany: (ks) => ks.forEach((k) => map.delete(k)),
+      update: (k, fn) => map.set(k, fn(map.get(k))),
+    }
+  }
+  const tables = { raw: makeKvTable(), organized: makeKvTable(), archive: makeKvTable() }
+  const globalState = { lastOrganizedAt: 0, organizationGenerations: [] }
+
+  const ctx = {
+    logger: { info() {}, warn() {}, error() {}, debug() {} },
+    tools: {
+      register(tool) {
+        tools.set(tool.name, tool)
+        return () => tools.delete(tool.name)
+      },
+    },
+    on(event, handler, options) {
+      listeners.push({ event, handler, options })
+      return () => {}
+    },
+    effect(fn, label) {
+      effects.push({ fn, label })
+      return () => {}
+    },
+    storageDomain: {
+      async open(spec) {
+        domains.push(spec)
+        return {
+          name: spec.name,
+          global: {
+            get: () => structuredClone(globalState),
+            set: (v) => Object.assign(globalState, v),
+          },
+          table: (n) => tables[n],
+          close: async () => {},
+        }
+      },
+    },
+  }
+  return { ctx, tools, listeners, effects, tables, domains, history }
+}
+
+/** 取某个事件的监听器。 */
+function listenerOf(listeners, event) {
+  return listeners.filter((l) => l.event === event)
+}
+
+const plugin = await import('../index.js')
+
+test('apply 注册三个工具且名字正确', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  assert.deepEqual([...h.tools.keys()].sort(), ['memory_archive', 'memory_search', 'memory_write'])
+})
+
+test('每个工具都有 description / parameters / execute', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  for (const [name, tool] of h.tools) {
+    assert.equal(typeof tool.description, 'string', `${name}.description`)
+    assert.ok(tool.description.length > 10, `${name}.description 太短`)
+    assert.equal(typeof tool.execute, 'function', `${name}.execute`)
+    assert.ok(tool.parameters && typeof tool.parameters === 'object', `${name}.parameters`)
+    assert.equal(typeof tool.output?.render, 'function', `${name}.output.render`)
+  }
+})
+
+test('memory_write 的参数是标准 JSON Schema,分类枚举与分类表一致', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  const w = h.tools.get('memory_write')
+  // defineTool 会把 parameters 规整成 {type:'object', properties:{...}}
+  assert.equal(w.parameters.type, 'object')
+  const props = w.parameters.properties
+  assert.equal(props.text.type, 'string')
+  assert.deepEqual(props.category.enum, ['user', 'project', 'rule', 'fact', 'meme', 'other'])
+})
+
+test('模型写入只进 raw,不直接改注入内容', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  const w = h.tools.get('memory_write')
+  const r = await w.execute({ text: '模型自己觉得该记的一条', category: 'fact' }, { agent: { session: { id: 's6' } }, turn: 1 })
+  assert.equal(r.ok, true, r.message)
+  assert.equal(r.pending, true, '应标记为待整理')
+  assert.equal(h.tables.raw.size, 1, '进 raw')
+  assert.equal(h.tables.organized.size, 0, '不该直接进正式条目')
+})
+
+test('被拒的写入不消耗本回合额度', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { maxWritesPerTurn: 1 })
+  await new Promise((r) => setImmediate(r))
+  const w = h.tools.get('memory_write')
+  const execCtx = { agent: { session: { id: 's7' } }, turn: 1 }
+
+  // 第一条含密钥 → 拒
+  const secret = await w.execute({ text: '我的 key 是 sk-abcdefghijklmnopqrstuvwxyz012345', category: 'other' }, execCtx)
+  assert.equal(secret.ok, false)
+  assert.ok(secret.message.includes('凭证'), secret.message)
+
+  // 额度没被吃掉,正常的一条还能写
+  const ok = await w.execute({ text: '正常的一条记忆内容', category: 'fact' }, execCtx)
+  assert.equal(ok.ok, true, `被拒不占额度,这条应该写得进去: ${ok.message}`)
+})
+
+test('system-prompt/assemble 监听器带 order 和 interpolate:false', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  const ls = listenerOf(h.listeners, 'system-prompt/assemble')
+  assert.equal(ls.length, 1, '应当挂一个 assemble 监听器')
+
+  // 空库时不注入
+  const empty = await ls[0].handler({ sections: [], contexts: [], variables: {} }, {}, () => ({ sections: [], contexts: [], variables: {} }))
+  assert.equal(empty.sections.length, 0, '空库不该塞空段')
+})
+
+/** 往 organized 表直接塞一条正式条目(模拟「用户已确认」的状态)。 */
+function seedOrganized(h, text, category = 'user', extra = {}) {
+  const now = Date.now()
+  const id = extra.id || `seed-${h.tables.organized.size + 1}`
+  h.tables.organized.put(id, {
+    id,
+    text,
+    category,
+    createdAt: now,
+    updatedAt: now,
+    origin: 'user',
+    ...extra,
+  })
+  return id
+}
+
+test('有记忆时注入段,且 order 是数字、interpolate 为 false', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '主人不吃香菜', 'user')
+
+  const ls = listenerOf(h.listeners, 'system-prompt/assemble')
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const out = await ls[0].handler(assembly, { agent: { session: { id: 's1' } } }, async () => assembly)
+
+  assert.equal(out.sections.length, 1, '应当注入一段')
+  const sec = out.sections[0]
+  assert.equal(typeof sec.order, 'number', 'order 必须是数字,否则整轮对话会失败')
+  assert.equal(sec.interpolate, false, 'interpolate 必须 false,否则记忆里的 {{ 会抛错')
+  assert.equal(typeof sec.name, 'string')
+  assert.ok(sec.text.includes('香菜'), '正文要进段')
+})
+
+test('记忆正文带 {{ }} 也不会抛错(interpolate:false 的意义)', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '模板写法是 {{ user.name }} 这种', 'fact', { id: 'tpl' })
+
+  const ls = listenerOf(h.listeners, 'system-prompt/assemble')
+  const assembly = { sections: [], contexts: [], variables: { user: { name: 'x' } } }
+  const out = await ls[0].handler(assembly, { agent: { session: { id: 's2' } } }, async () => assembly)
+  assert.equal(out.sections.length, 1)
+  assert.ok(out.sections[0].text.includes('{{ user.name }}'), '原文保留,不做插值')
+})
+
+test('同一会话第二次 assemble 取到同一段文字(前缀缓存前提)', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '项目路径在 D 盘', 'project')
+
+  const ls = listenerOf(h.listeners, 'system-prompt/assemble')
+  const mk = () => ({ sections: [], contexts: [], variables: {} })
+  const first = await ls[0].handler(mk(), { agent: { session: { id: 's3' } } }, async () => mk())
+
+  // 中途新增一条正式条目:首轮快照不该变
+  seedOrganized(h, '后来才记的一条事实', 'fact', { id: 'later' })
+  const second = await ls[0].handler(mk(), { agent: { session: { id: 's3' } } }, async () => mk())
+
+  assert.equal(first.sections[0].text, second.sections[0].text, '同会话注入正文必须字节不变')
+  assert.ok(!second.sections[0].text.includes('后来才记的'), '中途新增不该改首轮前缀')
+})
+
+test('pre-step 监听器注册时带 prepend:true', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  const ls = listenerOf(h.listeners, 'agent/pre-step')
+  assert.ok(ls.length >= 1)
+  assert.equal(ls[0].options?.prepend, true, 'prepend:true 才能在最前拿到决策')
+})
+
+test('不监听 turn/end(它不是 cordis 事件,挂上去永远不触发)', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  assert.equal(listenerOf(h.listeners, 'turn/end').length, 0, 'turn/end 只是会话记录类型,不是事件')
+})
+
+test('hint 水位按会话累积,首轮注入过的不会被立刻重报', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { hintEnabled: true })
+  await new Promise((r) => setImmediate(r))
+
+  // 库里先有一条老记忆:首轮注入已包含它
+  seedOrganized(h, '老的一条记忆', 'fact', { id: 'old', createdAt: 1000, updatedAt: 1000 })
+
+  // 插消息那个监听器是第一个注册的(prepend),清 limiter 那个在后
+  const hint = listenerOf(h.listeners, 'agent/pre-step')[0].handler
+  const run = (turn, step) =>
+    hint({ agent: { session: { id: 'sh' } }, turn, step, signal: { aborted: false } }, async () => ({ kind: 'proceed', messages: [] }))
+
+  // 第一回合:老记忆不该被当「新增」重报
+  const first = await run(1, 1)
+  assert.equal(first.messages.length, 0, '首轮注入过的旧记忆不该再提示一遍')
+
+  // 中途新增一条正式条目
+  seedOrganized(h, '刚整理进来的新条目', 'user', { id: 'fresh', createdAt: 2000, updatedAt: 2000 })
+  const second = await run(2, 1)
+  assert.equal(second.messages.length, 1, '新增条目应当提示一次')
+  assert.ok(second.messages[0].content[0].text.includes('1'), '提示里要有条数')
+
+  // 第三回合:已经报过了,不该重复
+  const third = await run(3, 1)
+  assert.equal(third.messages.length, 0, '同样的条目不该每回合重报')
+
+  // 每回合的第二步不插
+  seedOrganized(h, '又一条新的', 'user', { id: 'fresh2', createdAt: 3000, updatedAt: 3000 })
+  const step2 = await run(4, 2)
+  assert.equal(step2.messages.length, 0, '只在第一步插')
+})
+
+test('pre-step 遇到 reject 决策原样透传', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  const ls = listenerOf(h.listeners, 'agent/pre-step')
+  const reject = { kind: 'reject', reason: 'nope' }
+  const out = await ls[0].handler({ agent: { session: { id: 's9' } }, turn: 1, step: 1, signal: { aborted: false } }, async () => reject)
+  assert.equal(out, reject, 'reject 必须原样返回,不能包装')
+})
+
+test('hintEnabled 关闭时 pre-step 不插消息', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { hintEnabled: false })
+  await new Promise((r) => setImmediate(r))
+
+  const w = h.tools.get('memory_write')
+  await w.execute({ text: '一条新记忆', category: 'fact' }, { agent: { session: { id: 's4' } }, turn: 1 })
+
+  const ls = listenerOf(h.listeners, 'agent/pre-step')
+  const decision = { kind: 'proceed', messages: [] }
+  const out = await ls[0].handler(
+    { agent: { session: { id: 's4' } }, turn: 1, step: 1, signal: { aborted: false } },
+    async () => decision,
+  )
+  assert.equal(out.messages.length, 0, 'hintEnabled=false 时不该插消息')
+})
+
+test('插件导出形状符合宿主约定(name/inject/apply/Config)', () => {
+  assert.equal(plugin.name, 'global-memory')
+  assert.deepEqual(plugin.inject, ['tools', 'storageDomain'])
+  assert.equal(typeof plugin.apply, 'function')
+  assert.equal(typeof plugin.Config, 'function', 'schemastery 的 Config 是函数')
+})
+
+test('Config 默认值:autoMemory 关、hint 关', () => {
+  const parsed = plugin.Config({})
+  assert.equal(parsed.autoMemory, false)
+  assert.equal(parsed.hintEnabled, false)
+  assert.equal(parsed.injectBudgetChars, 4000)
+  assert.equal(parsed.maxWritesPerTurn, 3)
+})
+
+test('domain spec 合法:名字匹配、global 不接受 null', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  assert.equal(h.domains.length, 1, '应当打开一个 domain')
+  const spec = h.domains[0]
+  assert.match(spec.name, /^[a-z][a-z0-9_]*$/)
+  assert.equal(spec.global.schema.safeParse(null).success, false, 'global 不能接受 null')
+  for (const t of Object.keys(spec.tables)) assert.match(t, /^[a-z][a-z0-9_]*$/)
+})
+
+test('store 打不开时工具报可读错误而不是抛', async () => {
+  const h = makeCtx()
+  h.ctx.storageDomain.open = async () => {
+    throw new Error('后端没挂')
+  }
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  const w = h.tools.get('memory_write')
+  const r = await w.execute({ text: '随便一条', category: 'fact' }, { agent: { session: { id: 's5' } }, turn: 1 })
+  assert.equal(r.ok, false)
+  assert.ok(r.message.includes('后端没挂'), `错误信息要带上原因: ${r.message}`)
+})

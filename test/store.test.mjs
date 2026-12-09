@@ -1,0 +1,245 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { makeDomain } from './helpers.mjs'
+import { MemoryStore, WriteLimiter, REJECT } from '../src/store.js'
+
+const TABLES = { raw: 'raw', organized: 'organized', archive: 'archive' }
+
+/** @param {() => number} [now] */
+function makeStore(now = () => 1_700_000_000_000) {
+  const domain = makeDomain()
+  return { store: new MemoryStore({ domain, tables: TABLES, now }), domain }
+}
+
+test('write 默认进 raw,字段齐全', async () => {
+  const { store } = makeStore()
+  const r = await store.write({ text: '主人喜欢吃大白饭', category: 'user', sessionId: 's1', profile: 'web' })
+  assert.equal(r.ok, true)
+  assert.match(r.id, /^\d{8}T\d{6}-[0-9a-f]{6}$/)
+  assert.equal(r.entry.category, 'user')
+  assert.equal(r.entry.origin, 'agent')
+  assert.equal(r.entry.sourceSessionId, 's1')
+  assert.equal(r.entry.sourceProfile, 'web')
+  assert.equal(store.raw.size, 1)
+  assert.equal(store.organized.size, 0)
+})
+
+test('write into=organized 直接进正式条目', async () => {
+  const { store } = makeStore()
+  const r = await store.write({ text: '别叫胖', category: 'rule', into: 'organized', origin: 'user' })
+  assert.equal(r.ok, true)
+  assert.equal(store.organized.size, 1)
+  assert.equal(store.raw.size, 0)
+})
+
+test('write 拒空、拒超长、拒密钥', async () => {
+  const { store } = makeStore()
+  assert.equal((await store.write({ text: '   ' })).reason, REJECT.EMPTY)
+  assert.equal((await store.write({ text: null })).reason, REJECT.EMPTY)
+  const long = await store.write({ text: 'x'.repeat(5000) })
+  assert.equal(long.reason, REJECT.TOO_LONG)
+  const secret = await store.write({ text: '我的 key 是 sk-abcdefghijklmnopqrstuvwx' })
+  assert.equal(secret.reason, REJECT.SECRET)
+  assert.ok(secret.detail.hits.length > 0)
+  assert.equal(store.raw.size, 0)
+})
+
+test('write 去重:同一条写两遍只留一份', async () => {
+  const { store } = makeStore()
+  const first = await store.write({ text: '项目路径在 D:\\Projects\\demo' })
+  assert.equal(first.ok, true)
+  const second = await store.write({ text: '项目路径在 D:\\Projects\\demo。' })
+  assert.equal(second.ok, false)
+  assert.equal(second.reason, REJECT.DUPLICATE)
+  assert.equal(second.detail.id, first.id)
+  assert.equal(store.raw.size, 1)
+})
+
+test('write 去重是分层的:raw 和 organized 各查各的', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '同一句话' })
+  // raw 里有了,但 organized 里没有 → 写 organized 不该被 raw 挡住
+  const intoOrg = await store.write({ text: '同一句话', into: 'organized' })
+  assert.equal(intoOrg.ok, true)
+})
+
+test('search 关键词全命中 + 分类过滤 + 分层排序', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '主人喜欢吃大白饭', category: 'user' })
+  await store.write({ text: '主人不喜欢香菜和苦瓜', category: 'user' })
+  await store.write({ text: '仓库在 D:\\Projects\\demo', category: 'project', into: 'organized' })
+
+  const byTerm = store.search({ text: '主人' })
+  assert.equal(byTerm.total, 2)
+
+  const andTerms = store.search({ text: '主人 香菜' })
+  assert.equal(andTerms.total, 1)
+  assert.ok(andTerms.rows[0].text.includes('香菜'))
+
+  const byCat = store.search({ category: 'project' })
+  assert.equal(byCat.total, 1)
+  assert.equal(byCat.rows[0].layer, 'organized')
+
+  // organized 排在 raw 前面
+  const all = store.search({})
+  assert.equal(all.total, 3)
+  assert.equal(all.rows[0].layer, 'organized')
+
+  const scopeRaw = store.search({ scope: 'raw' })
+  assert.equal(scopeRaw.total, 2)
+
+  const limited = store.search({ limit: 1 })
+  assert.equal(limited.rows.length, 1)
+  assert.equal(limited.total, 3)
+})
+
+test('search 换行/大小写不敏感', async () => {
+  const { store } = makeStore()
+  await store.write({ text: 'Path is D:\\Projects\\demo' })
+  assert.equal(store.search({ text: 'path is' }).total, 1)
+  assert.equal(store.search({ text: 'PATH' }).total, 1)
+})
+
+test('archiveEntry 把 organized 挪进 archive', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '要被归档的', into: 'organized' })
+  const a = await store.archiveEntry(w.id)
+  assert.equal(a.ok, true)
+  assert.equal(store.organized.size, 0)
+  assert.equal(store.archive.size, 1)
+  assert.equal(store.archive.get(w.id).text, '要被归档的')
+})
+
+test('archiveEntry 也能归档 raw,且找不到时老实报', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '流水一条' })
+  assert.equal((await store.archiveEntry(w.id)).ok, true)
+  assert.equal(store.raw.size, 0)
+  assert.equal(store.archive.size, 1)
+
+  assert.equal((await store.archiveEntry('不存在')).reason, 'not-found')
+  assert.equal((await store.archiveEntry('')).reason, 'missing-id')
+})
+
+test('updateEntry 手改后自动 locked', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '原始文字', category: 'other', into: 'organized' })
+  const u = await store.updateEntry(w.id, { text: '改过的文字' })
+  assert.equal(u.ok, true)
+  assert.equal(u.entry.text, '改过的文字')
+  assert.equal(u.entry.locked, true)
+
+  const c = await store.updateEntry(w.id, { category: 'rule' })
+  assert.equal(c.entry.category, 'rule')
+
+  assert.equal((await store.updateEntry('nope', { text: 'x' })).reason, 'not-found')
+  assert.equal((await store.updateEntry(w.id, { text: '' })).reason, REJECT.EMPTY)
+})
+
+test('updateEntry 拒密钥', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '正常', into: 'organized' })
+  const u = await store.updateEntry(w.id, { text: 'token: ghp_abcdefghijklmnopqrstuvwxyz01' })
+  assert.equal(u.reason, REJECT.SECRET)
+})
+
+test('replaceOrganized 整表替换 + 压快照', async () => {
+  const { store, domain } = makeStore()
+  await store.write({ text: '旧条目 A', into: 'organized' })
+  await store.write({ text: '旧条目 B', into: 'organized' })
+  assert.equal(store.organized.size, 2)
+
+  const r = await store.replaceOrganized([
+    { text: '新条目 1', category: 'user' },
+    { text: '新条目 2', category: 'project' },
+    { text: '新条目 3', category: 'rule' },
+  ])
+  assert.equal(r.ok, true)
+  assert.equal(r.written, 3)
+  assert.equal(store.organized.size, 3)
+  assert.deepEqual(store.listOrganized().map((e) => e.text).sort(), ['新条目 1', '新条目 2', '新条目 3'])
+
+  const g = domain.global.get()
+  assert.equal(g.organizationGenerations.length, 1)
+  assert.equal(g.organizationGenerations[0].entries.length, 2, '快照是替换前的两条')
+  assert.ok(g.lastOrganizedAt > 0)
+})
+
+test('replaceOrganized 有一条不合法就整体不写', async () => {
+  const { store, domain } = makeStore()
+  await store.write({ text: '原有一条', into: 'organized' })
+
+  const bad = await store.replaceOrganized([{ text: '好的' }, { text: '   ' }])
+  assert.equal(bad.ok, false)
+  assert.equal(bad.reason, REJECT.EMPTY)
+  assert.equal(store.organized.size, 1, '原数据必须原封不动')
+  assert.equal(domain.global.get().organizationGenerations.length, 0)
+
+  const secret = await store.replaceOrganized([{ text: 'sk-abcdefghijklmnopqrstuvwx' }])
+  assert.equal(secret.reason, REJECT.SECRET)
+  assert.equal(store.organized.size, 1)
+})
+
+test('replaceOrganized 只保留最近 N 代', async () => {
+  const { store, domain } = makeStore()
+  for (let i = 0; i < 8; i++) {
+    await store.replaceOrganized([{ text: `第 ${i} 代` }], { keepGenerations: 3 })
+  }
+  const gens = domain.global.get().organizationGenerations
+  assert.equal(gens.length, 3)
+})
+
+test('rollbackTo 恢复某一代', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '第一代内容', into: 'organized' })
+  const r1 = await store.replaceOrganized([{ text: '第二代内容' }])
+  assert.equal(r1.ok, true)
+
+  const rb = await store.rollbackTo(r1.generationId)
+  assert.equal(rb.ok, true)
+  assert.equal(rb.restored, 1)
+  assert.deepEqual(store.listOrganized().map((e) => e.text), ['第一代内容'])
+
+  assert.equal((await store.rollbackTo('gen-不存在')).reason, 'generation-not-found')
+})
+
+test('stats 反映三张表', async () => {
+  const { store } = makeStore()
+  assert.deepEqual(store.stats(), {
+    lastOrganizedAt: 0,
+    generations: 0,
+    organizedCount: 0,
+    rawCount: 0,
+    archiveCount: 0,
+  })
+  await store.write({ text: 'a' })
+  await store.write({ text: 'b', into: 'organized' })
+  const w = await store.write({ text: 'c', into: 'organized' })
+  await store.archiveEntry(w.id)
+  const s = store.stats()
+  assert.equal(s.rawCount, 1)
+  assert.equal(s.organizedCount, 1)
+  assert.equal(s.archiveCount, 1)
+})
+
+test('listOrganized 按时间稳定排序', async () => {
+  let t = 1000
+  const { store } = makeStore(() => (t += 10))
+  await store.write({ text: '1', into: 'organized' })
+  await store.write({ text: '2', into: 'organized' })
+  await store.write({ text: '3', into: 'organized' })
+  assert.deepEqual(store.listOrganized().map((e) => e.text), ['1', '2', '3'])
+})
+
+test('WriteLimiter 按回合计配额', () => {
+  const lim = new WriteLimiter(2)
+  assert.equal(lim.take('s1#1'), true)
+  assert.equal(lim.take('s1#1'), true)
+  assert.equal(lim.take('s1#1'), false)
+  // 另一个回合不受影响
+  assert.equal(lim.take('s1#2'), true)
+  lim.reset('s1#1')
+  assert.equal(lim.take('s1#1'), true)
+  lim.clear()
+  assert.equal(lim.counts.size, 0)
+})

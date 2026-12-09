@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Global Memory",
+    "description": "A long-term memory library shared across sessions and profiles. The model can write entries and search them; AI organization consolidates raw entries into categorized ones and shows you the result before saving.",
+    "detail": "Memory lives in $DSH_HOME/storages/global_memory/, shared by every profile, so switching profiles never loses it. Three layers: raw (pending), organized (the only layer injected) and archive. The model can only write to raw; what enters the prompt is your decision. First-turn injection is frozen per session to keep the prefix cache intact, and mid-session updates arrive as a short hint after the user message, rendered as a collapsible context-injection row."
+  }
+}

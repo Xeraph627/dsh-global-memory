@@ -1,0 +1,27 @@
+# dsh-global-memory bundle patch: 宿主插件(记忆库 + memory_write/search/archive)
+# 以及后续的「记住」按钮与「Agent 记忆」设置页。
+#
+# 激活:`dsh plugin --profile <name> add dsh-global-memory`
+#
+# 注意事项(都是踩过的坑):
+# - `name` 必须是**实际包名**。cordis 按 name import 包,写错会
+#   `Cannot find package`,插件直接起不来。
+# - 这里**不写任何路径**。记忆库位置由 storageDomain 决定
+#   (`$DSH_HOME/storages`,所有 profile 共用一份)。
+#   历史教训:老插件把记忆正文写进本文件,换 profile 就丢记忆;
+#   还有插件把某台机器的路径写死,别人装了指向不存在的目录。
+# - 纯 insert(id/name)可以热挂载免重启。
+#
+# 记忆内容永远不进这里 —— 这个文件只放开关。
+- insert:
+    - id: global-memory
+      name: dsh-global-memory
+      config:
+        # 关着 = 只有你点「记住」才写入。想让模型自己判断该记什么就打开。
+        autoMemory: false
+        # 首轮注入系统提示的记忆正文字符上界(按分类整块裁)
+        injectBudgetChars: 4000
+        # 每回合最多主动写入条数
+        maxWritesPerTurn: 3
+        # 中途有新记忆时补一条提示(只报条数,不带正文)
+        hintEnabled: false

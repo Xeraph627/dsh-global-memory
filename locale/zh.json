@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "全局记忆",
+    "description": "跨会话、跨 profile 的长期记忆库。模型可以主动记、也可以检索;AI 整理把流水记忆归并成分类条目,整理结果先给你过目再保存。",
+    "detail": "记忆正文存在 $DSH_HOME/storages/global_memory/,所有 profile 共用,换 profile 不丢。分 raw(待整理)、organized(正式条目,只有这层注入)、archive(归档)三层;模型只能往 raw 写,进不进提示词由你决定。首轮注入按会话冻结保住前缀缓存,中途更新只在用户消息后补一条短提示,渲染成可折叠的「上下文注入」行。"
+  }
+}

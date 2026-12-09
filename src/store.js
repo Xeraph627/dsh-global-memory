@@ -1,0 +1,398 @@
+/**
+ * 记忆操作层:把「写一条 / 查 / 归档 / 整理」四个动作落到 Domain 的三张表上。
+ *
+ * 这一层不碰 DSH 事件,只接受一个已打开的 `Domain` 和一个操作者身份,
+ * 所以它能在单测里用一个内存版 Domain 替身跑通。
+ *
+ * 两层设计:
+ * - `raw` 是流水,只追加。模型随口记的东西都在这,允许乱、允许重复。
+ * - `organized` 是整理过的正式条目。AI 整理产出、用户确认后才写进来。
+ *   注入系统提示的内容**只来自 organized**,raw 只用来给整理当素材,
+ *   这样用户始终能掌控「模型到底被告知了什么」。
+ *
+ * @module dsh-global-memory/src/store
+ */
+
+import {
+  MAX_TEXT_CHARS,
+  findDuplicate,
+  makeEntryId,
+  normalizeCategory,
+  normalizeText,
+  scanSecrets,
+} from './pure.js'
+
+/** 写入被拒时的原因码。调用方据此拼给模型的提示语。 */
+export const REJECT = {
+  EMPTY: 'empty',
+  TOO_LONG: 'too-long',
+  SECRET: 'secret',
+  DUPLICATE: 'duplicate',
+  WRITE_LIMIT: 'write-limit',
+}
+
+/**
+ * 计数器:每回合最多写 N 条。按 sessionId 记,回合结束由调用方 reset。
+ * 放这里是因为它是「写入口」的一部分,不该散在插件主体里。
+ */
+export class WriteLimiter {
+  /**
+   * @param {number} max 每回合上限
+   */
+  constructor(max) {
+    this.max = Math.max(1, Number(max) || 3)
+    /** @type {Map<string, number>} */
+    this.counts = new Map()
+  }
+
+  /**
+   * 尝试占用一个写入名额。
+   * @param {string} turnKey 回合标识,一般用 `${sessionId}#${turn}`
+   * @returns {boolean} 还有名额返回 true 并 +1
+   */
+  take(turnKey) {
+    const used = this.counts.get(turnKey) || 0
+    if (used >= this.max) return false
+    this.counts.set(turnKey, used + 1)
+    return true
+  }
+
+  /**
+   * 退还一个名额。写被拒(重复、超长、含密钥)不该吃掉配额 ——
+   * 模型换个说法重试是合理的,不该因为试错就把额度耗光。
+   * @param {string} turnKey 回合标识
+   */
+  release(turnKey) {
+    const used = this.counts.get(turnKey) || 0
+    if (used <= 1) this.counts.delete(turnKey)
+    else this.counts.set(turnKey, used - 1)
+  }
+
+  /**
+   * 清掉一个回合的计数。回合结束时调用,避免 map 无限增长。
+   * @param {string} turnKey 回合标识
+   */
+  reset(turnKey) {
+    this.counts.delete(turnKey)
+  }
+
+  /** 清空所有计数(插件卸载时用)。 */
+  clear() {
+    this.counts.clear()
+  }
+}
+
+/**
+ * 记忆库。持有已打开的 Domain,对外只暴露语义化操作。
+ */
+export class MemoryStore {
+  /**
+   * @param {object} deps
+   * @param {import('./domain.js').buildDomainSpec extends Function ? any : any} deps.domain 已打开的 Domain
+   * @param {{ raw: string, organized: string, archive: string }} deps.tables 表名
+   * @param {() => number} [deps.now] 时间源,测试可注入
+   */
+  constructor({ domain, tables, now = () => Date.now() }) {
+    this.domain = domain
+    this.tables = tables
+    this.now = now
+  }
+
+  /** @returns {any} raw 表句柄 */
+  get raw() {
+    return this.domain.table(this.tables.raw)
+  }
+
+  /** @returns {any} organized 表句柄 */
+  get organized() {
+    return this.domain.table(this.tables.organized)
+  }
+
+  /** @returns {any} archive 表句柄 */
+  get archive() {
+    return this.domain.table(this.tables.archive)
+  }
+
+  /**
+   * 全部 organized 条目,按写入顺序。
+   * @returns {Array<object>} 条目数组
+   */
+  listOrganized() {
+    return [...this.organized.entries()]
+      .map(([, v]) => v)
+      .sort((a, b) => (a.createdAt - b.createdAt) || String(a.id).localeCompare(String(b.id)))
+  }
+
+  /**
+   * 全部 raw 流水,按写入顺序。
+   * @returns {Array<object>} 条目数组
+   */
+  listRaw() {
+    return [...this.raw.entries()]
+      .map(([, v]) => v)
+      .sort((a, b) => (a.createdAt - b.createdAt) || String(a.id).localeCompare(String(b.id)))
+  }
+
+  /**
+   * 写一条记忆。过四道闸:规范化 → 密钥扫描 → 去重 → 落表。
+   *
+   * 默认写 raw;`into: 'organized'` 时直接写正式条目(用户点「记住」走这条,
+   * 因为它表达的是「这条我要」的明确意图,不该再等整理)。
+   *
+   * @param {object} input
+   * @param {string} input.text 正文
+   * @param {string} [input.category] 分类
+   * @param {string} [input.origin] agent / user / organize
+   * @param {string} [input.into] raw / organized,默认 raw
+   * @param {string} [input.sessionId] 来源会话
+   * @param {string} [input.profile] 来源 profile
+   * @param {string} [input.messageId] 来源消息
+   * @param {boolean} [input.locked] 是否锁住(不让整理覆盖)
+   * @returns {Promise<{ ok: boolean, id?: string, reason?: string, detail?: any, entry?: object }>}
+   */
+  async write(input) {
+    const normalized = normalizeText(input?.text)
+    if (!normalized.ok) {
+      return {
+        ok: false,
+        reason: normalized.reason === 'too-long' ? REJECT.TOO_LONG : REJECT.EMPTY,
+        detail: normalized.reason === 'too-long' ? { limit: MAX_TEXT_CHARS, actual: normalized.text.length } : undefined,
+      }
+    }
+
+    const secret = scanSecrets(normalized.text)
+    if (!secret.safe) {
+      return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits } }
+    }
+
+    const into = input?.into === 'organized' ? 'organized' : 'raw'
+    const pool = into === 'organized' ? this.listOrganized() : this.listRaw()
+    const dup = findDuplicate(normalized.text, pool)
+    if (dup.duplicate) {
+      return { ok: false, reason: REJECT.DUPLICATE, detail: { id: dup.match.id, score: Number(dup.match.score.toFixed(3)) } }
+    }
+
+    const ts = this.now()
+    const entry = {
+      id: makeEntryId(ts),
+      text: normalized.text,
+      category: normalizeCategory(input?.category),
+      createdAt: ts,
+      updatedAt: ts,
+      origin: typeof input?.origin === 'string' ? input.origin : 'agent',
+    }
+    if (typeof input?.sessionId === 'string' && input.sessionId !== '') entry.sourceSessionId = input.sessionId
+    if (typeof input?.profile === 'string' && input.profile !== '') entry.sourceProfile = input.profile
+    if (typeof input?.messageId === 'string' && input.messageId !== '') entry.sourceMessageId = input.messageId
+    if (input?.locked === true) entry.locked = true
+
+    await this[into].put(entry.id, entry)
+    return { ok: true, id: entry.id, entry }
+  }
+
+  /**
+   * 检索。先 organized 再 raw,按关键词命中数排序。
+   *
+   * 检索故意做得很朴素:子串匹配。向量检索对一个几百条的库是过度设计,
+   * 而且会引入「为什么这条搜不到」的不确定性。宁可结果多一点。
+   *
+   * @param {object} query
+   * @param {string} [query.text] 关键词,空格分隔多词全命中
+   * @param {string} [query.category] 只看某分类
+   * @param {string} [query.scope] organized / raw / all,默认 all
+   * @param {number} [query.limit] 条数上限,默认 20
+   * @returns {{ rows: Array<object>, total: number, scanned: number }}
+   */
+  search(query = {}) {
+    const scope = query.scope === 'raw' || query.scope === 'organized' ? query.scope : 'all'
+    const limit = Math.max(1, Math.min(200, Math.floor(Number(query.limit) || 20)))
+    const terms = typeof query.text === 'string'
+      ? query.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
+      : []
+    const category = typeof query.category === 'string' && query.category.trim() !== ''
+      ? normalizeCategory(query.category)
+      : null
+
+    /** @type {Array<{ row: object, layer: string }>} */
+    const pool = []
+    if (scope === 'all' || scope === 'organized') {
+      for (const row of this.listOrganized()) pool.push({ row, layer: 'organized' })
+    }
+    if (scope === 'all' || scope === 'raw') {
+      for (const row of this.listRaw()) pool.push({ row, layer: 'raw' })
+    }
+
+    const matched = []
+    for (const item of pool) {
+      const row = item.row
+      if (category !== null && normalizeCategory(row.category) !== category) continue
+      if (terms.length === 0) {
+        matched.push(item)
+        continue
+      }
+      const hay = String(row.text || '').toLowerCase()
+      if (terms.every((t) => hay.includes(t))) matched.push(item)
+    }
+
+    // organized 优先,其次新的在前 —— 整理过的更可信,也更有用。
+    matched.sort((a, b) => {
+      if (a.layer !== b.layer) return a.layer === 'organized' ? -1 : 1
+      return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
+    })
+
+    return {
+      rows: matched.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
+      total: matched.length,
+      scanned: pool.length,
+    }
+  }
+
+  /**
+   * 归档:从 organized 拿掉,放进 archive。文件不删,可恢复。
+   * @param {string} id 条目 id
+   * @returns {Promise<{ ok: boolean, reason?: string, entry?: object }>}
+   */
+  async archiveEntry(id) {
+    const key = String(id || '')
+    if (key === '') return { ok: false, reason: 'missing-id' }
+    const found = this.organized.get(key)
+    if (found === undefined) {
+      const inRaw = this.raw.get(key)
+      if (inRaw === undefined) return { ok: false, reason: 'not-found' }
+      await this.raw.delete(key)
+      await this.archive.put(inRaw.id, { ...inRaw, updatedAt: this.now() })
+      return { ok: true, entry: inRaw }
+    }
+    await this.organized.delete(key)
+    const archived = { ...found, updatedAt: this.now() }
+    await this.archive.put(archived.id, archived)
+    return { ok: true, entry: archived }
+  }
+
+  /**
+   * 更新一条 organized 条目(用户手改正文/分类走这条)。
+   * 手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
+   *
+   * @param {string} id 条目 id
+   * @param {{ text?: string, category?: string, locked?: boolean }} patch 改动
+   * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object }>}
+   */
+  async updateEntry(id, patch = {}) {
+    const key = String(id || '')
+    if (key === '') return { ok: false, reason: 'missing-id' }
+    const current = this.organized.get(key)
+    if (current === undefined) return { ok: false, reason: 'not-found' }
+
+    const next = { ...current }
+    if (patch.text !== undefined) {
+      const normalized = normalizeText(patch.text)
+      if (!normalized.ok) {
+        return { ok: false, reason: normalized.reason === 'too-long' ? REJECT.TOO_LONG : REJECT.EMPTY }
+      }
+      const secret = scanSecrets(normalized.text)
+      if (!secret.safe) return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits } }
+      next.text = normalized.text
+    }
+    if (patch.category !== undefined) next.category = normalizeCategory(patch.category)
+    if (patch.locked !== undefined) next.locked = patch.locked === true
+    else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
+    next.updatedAt = this.now()
+
+    await this.organized.put(key, next)
+    return { ok: true, entry: next }
+  }
+
+  /**
+   * 用一批条目整表替换 organized。AI 整理确认后保存走这条。
+   *
+   * 实现是「先删后写」而不是「diff 后增量」:整理会改 id、合并多条、
+   * 拆开一条,增量对齐的复杂度不值得,而整表替换是事务性最清楚的语义。
+   * 会先把上一代快照压进 global.organizationGenerations,保证能回滚。
+   *
+   * @param {Array<{ text: string, category?: string }>} entries 新条目
+   * @param {{ by?: string, keepGenerations?: number, origin?: string }} [options]
+   * @returns {Promise<{ ok: boolean, reason?: string, written?: number, generationId?: string }>}
+   */
+  async replaceOrganized(entries, options = {}) {
+    const list = Array.isArray(entries) ? entries : []
+    const keep = Math.max(1, Math.min(20, Math.floor(Number(options.keepGenerations) || 5)))
+    const now = this.now()
+
+    // 先校验全部条目,一条不合法就整体不写 —— 整理结果要么全对要么全不动。
+    /** @type {Array<object>} */
+    const prepared = []
+    for (const raw of list) {
+      const normalized = normalizeText(raw?.text)
+      if (!normalized.ok) {
+        return { ok: false, reason: normalized.reason === 'too-long' ? REJECT.TOO_LONG : REJECT.EMPTY, detail: { text: String(raw?.text ?? '').slice(0, 80) } }
+      }
+      const secret = scanSecrets(normalized.text)
+      if (!secret.safe) {
+        return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits, text: normalized.text.slice(0, 80) } }
+      }
+      prepared.push({
+        id: makeEntryId(now),
+        text: normalized.text,
+        category: normalizeCategory(raw?.category),
+        createdAt: now,
+        updatedAt: now,
+        origin: typeof options.origin === 'string' ? options.origin : 'organize',
+      })
+    }
+
+    // 压快照:保留当前 organized 全量,供回滚
+    const previous = this.listOrganized()
+    const global = this.domain.global
+    const state = global.get()
+    const generations = Array.isArray(state?.organizationGenerations) ? [...state.organizationGenerations] : []
+    const generationId = `gen-${makeEntryId(now)}`
+    generations.push({ id: generationId, createdAt: now, entries: previous, by: options.by || 'user' })
+    while (generations.length > keep) generations.shift()
+
+    // 删旧写新
+    const existingKeys = [...this.organized.keys()]
+    if (existingKeys.length > 0) await this.organized.deleteMany(existingKeys)
+    for (const entry of prepared) await this.organized.put(entry.id, entry)
+
+    await global.set({ ...state, lastOrganizedAt: now, organizationGenerations: generations })
+    return { ok: true, written: prepared.length, generationId }
+  }
+
+  /**
+   * 回滚到某一代整理结果。
+   * @param {string} generationId 代号
+   * @returns {Promise<{ ok: boolean, reason?: string, restored?: number }>}
+   */
+  async rollbackTo(generationId) {
+    const state = this.domain.global.get()
+    const generations = Array.isArray(state?.organizationGenerations) ? state.organizationGenerations : []
+    const target = generations.find((g) => g.id === generationId)
+    if (target === undefined) return { ok: false, reason: 'generation-not-found' }
+
+    const existingKeys = [...this.organized.keys()]
+    if (existingKeys.length > 0) await this.organized.deleteMany(existingKeys)
+    for (const entry of target.entries || []) {
+      if (entry && typeof entry.id === 'string') await this.organized.put(entry.id, entry)
+    }
+    await this.domain.global.set({
+      ...state,
+      lastOrganizedAt: this.now(),
+      // 回滚本身不产生新代;把已回滚的那代之后的分支丢掉没有意义(用户可能想再回来),
+      // 所以只更新时间戳。
+    })
+    return { ok: true, restored: (target.entries || []).length }
+  }
+
+  /** @returns {{ lastOrganizedAt: number, generations: number, organizedCount: number, rawCount: number, archiveCount: number }} */
+  stats() {
+    const state = this.domain.global.get()
+    const generations = Array.isArray(state?.organizationGenerations) ? state.organizationGenerations.length : 0
+    return {
+      lastOrganizedAt: Number(state?.lastOrganizedAt) || 0,
+      generations,
+      organizedCount: this.organized.size,
+      rawCount: this.raw.size,
+      archiveCount: this.archive.size,
+    }
+  }
+}
