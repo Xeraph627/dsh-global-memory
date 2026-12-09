@@ -14,11 +14,11 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "README.md",
     "index.js",
     "client.js",
     "cordis.patch.yml",
     "locale/",
-    "docs/",
     "icon.svg",
     "src/"
   ],
