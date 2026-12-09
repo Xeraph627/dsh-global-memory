@@ -1,0 +1,564 @@
+/**
+ * DSH 长期记忆插件 —— Web 客户端 bundle。
+ *
+ * 两件东西:
+ *   1. 每条回复下方多一个「记住」按钮(conversation.chat.assistant-actions 插槽)
+ *   2. 设置里多一页「Agent 记忆」(settings.section 插槽)
+ *
+ * 三个必须照抄的宿主约束(踩过,别再试):
+ *   - 整个文件包一层 IIFE。宿主把多个插件的源码拼进同一个 <script>,
+ *     顶层 const 会进全局词法作用域,重名直接 SyntaxError。
+ *   - 注册 id 只能写在 `load({ id, factory })` 的实参位置上。藏进 IIFE 返回值里
+ *     静态扫描读不到,插件更新时会被拒绝(issue #69)。所以 IIFE 只负责算
+ *     APP_BASE 并把 factory 交出去,id 留在外面的字面量里。
+ *   - 注册 id 必须等于 load 的 entry id,否则 ModuleLoader 报
+ *     “loaded without registering <name>”。
+ */
+window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
+  /**
+   * 子路径部署前缀(issue #64):DSH 挂在反代子路径(如 fnOS 的 /app/<id>/)下时,
+   * 插件自己的 HTTP 路由也必须带同一前缀;否则请求落到反代的 SPA 兜底上,
+   * 拿回 index.html,前端 r.json() 直接炸在 "Unexpected token '<'"。
+   *
+   * 前缀从加载本 bundle 的 <script src> 反推:模块地址形如
+   * `<前缀>/plugins/dsh-global-memory/client.js?rev=...`,根路径部署时前缀是空串。
+   * 只在脚本执行时算一次 —— 工厂函数是延迟执行的,那时 script 元素已经被 loader 摘掉了。
+   */
+  const detectAppBase = (doc, href) => {
+    const strip = (p) => String(p || '').replace(/\/+$/, '')
+    const fromPath = (p) => {
+      const m = /^(.*?)\/plugins\//.exec(String(p || ''))
+      return m ? strip(m[1]) : null
+    }
+    if (!doc) return ''
+    try {
+      const src = doc.currentScript && doc.currentScript.src
+      if (src) {
+        const base = fromPath(new URL(src, doc.baseURI || href).pathname)
+        if (base !== null) return base
+      }
+    } catch (e) { /* 非浏览器 / 非脚本方式加载 */ }
+    try {
+      for (const el of doc.querySelectorAll('script[src]')) {
+        const base = fromPath(new URL(el.src, doc.baseURI || href).pathname)
+        if (base !== null) return base
+      }
+    } catch (e) { /* 极简 DOM 没有完整查询能力 */ }
+    try {
+      const path = new URL(doc.baseURI).pathname
+      if (path.endsWith('/')) return strip(path)
+    } catch (e) { /* document.baseURI */ }
+    return ''
+  }
+  const APP_BASE = detectAppBase(
+    typeof document === 'undefined' ? null : document,
+    typeof location === 'undefined' ? '' : location.href,
+  )
+
+  /** 站内根绝对路径补应用前缀;外部 URL、协议相对、blob:/data: 原样返回。 */
+  const absAppPath = (u) => {
+    const s = String(u == null ? '' : u)
+    if (!s || s[0] !== '/' || s[1] === '/') return s
+    if (!APP_BASE || s === APP_BASE || s.indexOf(APP_BASE + '/') === 0) return s
+    return APP_BASE + s
+  }
+
+  return (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    Object.defineProperty(exports, Symbol.toStringTag, { value: 'Module' })
+
+    const React = require('react')
+    const NS = 'global-memory'
+
+    /** 接口前缀,必须和宿主 index.js 里的 API_BASE 一致。 */
+    const API_BASE = '/dsh-global-memory-api'
+
+    /** 分类白名单,跟宿主 src/pure.js 的 CATEGORIES 一致。 */
+    const CATEGORIES = ['user', 'project', 'rule', 'fact', 'meme', 'other']
+
+    const CSS = [
+      '.gm-action{display:inline-flex;align-items:center;gap:4px;border:none;background:transparent;cursor:pointer;padding:2px 6px;border-radius:6px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);opacity:.75;transition:opacity .15s,background .15s,color .15s}',
+      '.gm-action:hover:not(:disabled){opacity:1;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-action:disabled{cursor:default;opacity:.5}',
+      '.gm-action[data-state=done]{color:var(--dsw-alias-brand-primary);opacity:1}',
+      '.gm-action[data-state=error]{color:var(--dsw-alias-label-error, #d9534f);opacity:1}',
+
+      '.gm-panel{display:flex;flex-direction:column;gap:14px;padding:4px 0;font-size:13px;color:var(--dsw-alias-label-primary)}',
+      '.gm-panel .gm-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}',
+      '.gm-panel .gm-tabs{display:flex;gap:4px;align-items:center;border-bottom:1px solid var(--dsw-alias-border-l1);padding-bottom:6px}',
+      '.gm-panel .gm-tab{border:none;background:transparent;cursor:pointer;padding:5px 10px;border-radius:6px;font-size:13px;color:var(--dsw-alias-label-secondary)}',
+      '.gm-panel .gm-tab:hover{background:var(--dsw-alias-bg-layer-2)}',
+      '.gm-panel .gm-tab.on{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font-weight:600}',
+      '.gm-panel .gm-count{font-size:12px;color:var(--dsw-alias-label-secondary);line-height:1.6}',
+      '.gm-panel .gm-empty{padding:28px 12px;text-align:center;color:var(--dsw-alias-label-secondary);font-size:13px;line-height:1.8}',
+      '.gm-card{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:8px;background:var(--dsw-alias-bg-layer-1)}',
+      '.gm-card .gm-meta{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}',
+      '.gm-card .gm-text{white-space:pre-wrap;word-break:break-word;line-height:1.65}',
+      '.gm-card textarea{width:100%;box-sizing:border-box;min-height:70px;resize:vertical;font:inherit;line-height:1.6;padding:8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-card select{font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-btn{font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-btn:disabled{opacity:.5;cursor:default}',
+      '.gm-btn.primary{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}',
+      '.gm-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
+      '.gm-badge.locked{color:var(--dsw-alias-brand-primary)}',
+      '.gm-err{margin:6px 0 0;color:var(--dsw-alias-label-error, #d9534f);font-size:12px}',
+      '.gm-sep{height:1px;background:var(--dsw-alias-border-l1);margin:2px 0}',
+    ]
+
+    /** 注入一次样式表,带标记避免重复。 */
+    const ensureCss = () => {
+      if (typeof document === 'undefined') return
+      if (document.querySelector('style[data-plugin-css="dsh-global-memory"]')) return
+      const el = document.createElement('style')
+      el.setAttribute('data-plugin-css', 'dsh-global-memory')
+      el.textContent = CSS.join('\n')
+      document.head.appendChild(el)
+    }
+
+    /** 发一个接口请求。失败抛带 payload 的 Error,方便上层区分「重复」和「真错」。 */
+    const api = async (path, body) => {
+      const init = body === undefined
+        ? { method: 'GET' }
+        : {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+          }
+      const res = await fetch(absAppPath(API_BASE + path), init)
+      let data = null
+      try {
+        data = await res.json()
+      } catch (e) {
+        // 反代兜底返回 HTML 时 res.json() 会抛;给出能定位的错
+        throw new Error(`接口 ${path} 返回了非 JSON(HTTP ${res.status})`)
+      }
+      if (!res.ok || (data && data.ok === false)) {
+        const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`
+        const err = new Error(msg)
+        err.payload = data
+        throw err
+      }
+      return data
+    }
+
+    /** 内建文案。locale 服务要求中英双语基线一次注册。 */
+    const DICT = {
+      zh: {
+        'action.remember': '记住',
+        'action.remembering': '记…',
+        'action.remembered': '已记住',
+        'action.exists': '已记过',
+        'action.failed': '没记住',
+        'action.title': '把这条回复收进长期记忆',
+
+        'panel.title': 'Agent 记忆',
+        'panel.subtitle': '模型能查、你也能查。只有「正式条目」会进系统提示;待整理区等你确认。',
+        'panel.tab.organized': '正式条目',
+        'panel.tab.raw': '待整理',
+        'panel.tab.archive': '归档',
+        'panel.empty.organized': '还没有正式条目。在回复下面点「记住」,或者在下面手动加一条。',
+        'panel.empty.raw': '没有待整理的流水。模型主动记下的内容会先堆在这里。',
+        'panel.empty.archive': '归档区是空的。',
+        'panel.refresh': '刷新',
+        'panel.add': '加一条',
+        'panel.addPlaceholder': '写一条要长期记住的事,一句完整的话',
+        'panel.save': '保存',
+        'panel.cancel': '取消',
+        'panel.edit': '编辑',
+        'panel.archive': '归档',
+        'panel.loading': '读取中…',
+        'panel.errLoad': '读取失败: {msg}',
+        'panel.errSave': '保存失败: {msg}',
+        'panel.locked': '已锁定',
+        'panel.fromAgent': '模型记的',
+        'panel.fromUser': '你记的',
+        'panel.truncated': '已裁掉代码块后保存',
+        'panel.storePath': '存储位置:$DSH_HOME/storages/global_memory/,所有 profile 共用。',
+        'panel.cat': '分类',
+
+        'cat.user': '关于主人',
+        'cat.project': '项目与环境',
+        'cat.rule': '规则',
+        'cat.fact': '事实',
+        'cat.meme': '梗与名场面',
+        'cat.other': '其它',
+      },
+      en: {
+        'action.remember': 'Remember',
+        'action.remembering': 'Saving…',
+        'action.remembered': 'Remembered',
+        'action.exists': 'Already saved',
+        'action.failed': 'Failed',
+        'action.title': 'Save this reply to long-term memory',
+
+        'panel.title': 'Agent memory',
+        'panel.subtitle': 'Searchable by the model and by you. Only organized entries are injected.',
+        'panel.tab.organized': 'Organized',
+        'panel.tab.raw': 'Pending',
+        'panel.tab.archive': 'Archive',
+        'panel.empty.organized': 'No organized entries yet. Click Remember under a reply, or add one below.',
+        'panel.empty.raw': 'No pending entries. What the model writes lands here first.',
+        'panel.empty.archive': 'Archive is empty.',
+        'panel.refresh': 'Refresh',
+        'panel.add': 'Add',
+        'panel.addPlaceholder': 'One complete sentence worth keeping',
+        'panel.save': 'Save',
+        'panel.cancel': 'Cancel',
+        'panel.edit': 'Edit',
+        'panel.archive': 'Archive',
+        'panel.loading': 'Loading…',
+        'panel.errLoad': 'Load failed: {msg}',
+        'panel.errSave': 'Save failed: {msg}',
+        'panel.locked': 'Locked',
+        'panel.fromAgent': 'by model',
+        'panel.fromUser': 'by you',
+        'panel.truncated': 'Code blocks were stripped',
+        'panel.storePath': 'Stored at $DSH_HOME/storages/global_memory/, shared across profiles.',
+        'panel.cat': 'Category',
+
+        'cat.user': 'About user',
+        'cat.project': 'Project',
+        'cat.rule': 'Rules',
+        'cat.fact': 'Facts',
+        'cat.meme': 'Memes',
+        'cat.other': 'Other',
+      },
+    }
+
+    /**
+     * 取一次 t。`locale.bind()` 返回的函数是**稳定引用**、且在调用时读当前语言,
+     * 并原生支持 `{name}` 插值 —— 所以不需要自己包一层,也不会把语言锁死。
+     */
+    const makeT = (locale) => locale.bind(NS)
+
+    /**
+     * 「记住」按钮。
+     *
+     * 只上报 messageId 和 sessionId —— 正文由宿主按 id 去会话表面里取。
+     * 这样客户端不必理解会话数据结构,也不会因为消息被压缩/替换而记错内容。
+     */
+    const RememberAction = ({ messageId, sessionId, t, enabled }) => {
+      const [state, setState] = React.useState('idle')
+      const [title, setTitle] = React.useState(t('action.title'))
+
+      const click = React.useCallback(async () => {
+        if (state === 'saving' || state === 'done' || state === 'exists') return
+        setState('saving')
+        try {
+          const out = await api('/remember', { messageId, sessionId })
+          setState('done')
+          setTitle(out && out.truncated ? t('panel.truncated') : t('action.title'))
+        } catch (error) {
+          const payload = error && error.payload
+          // 已经记过:不是错,别引导用户重试
+          if (payload && payload.reason === 'duplicate') {
+            setState('exists')
+            setTitle((payload && payload.message) || t('action.exists'))
+            return
+          }
+          setState('error')
+          setTitle((error && error.message) || t('action.failed'))
+        }
+      }, [messageId, sessionId, state, t])
+
+      const label =
+        state === 'saving'
+          ? t('action.remembering')
+          : state === 'done'
+            ? t('action.remembered')
+            : state === 'exists'
+              ? t('action.exists')
+              : state === 'error'
+                ? t('action.failed')
+                : t('action.remember')
+
+      return React.createElement(
+        'button',
+        {
+          type: 'button',
+          className: 'gm-action',
+          'data-state': state,
+          disabled:
+            enabled === false ||
+            !messageId ||
+            state === 'saving' ||
+            state === 'done' ||
+            state === 'exists',
+          title,
+          onClick: click,
+        },
+        label,
+      )
+    }
+
+    /** 一条记忆的卡片:展示 / 就地编辑 / 归档。 */
+    const MemoryCard = ({ row, t, onChanged, readOnly }) => {
+      const [editing, setEditing] = React.useState(false)
+      const [draft, setDraft] = React.useState(String(row.text ?? ''))
+      const [category, setCategory] = React.useState(
+        CATEGORIES.includes(row.category) ? row.category : 'other',
+      )
+      const [busy, setBusy] = React.useState(false)
+      const [err, setErr] = React.useState('')
+
+      const save = async () => {
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/update', { id: row.id, text: draft, category })
+          setEditing(false)
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const archive = async () => {
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/archive', { id: row.id })
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const when = Number(row.updatedAt || row.createdAt || 0)
+      const timeText = when ? new Date(when).toLocaleString() : ''
+      const originText = row.origin === 'user' ? t('panel.fromUser') : t('panel.fromAgent')
+
+      return React.createElement(
+        'div',
+        { className: 'gm-card' },
+        React.createElement(
+          'div',
+          { className: 'gm-meta' },
+          React.createElement('span', { className: 'gm-badge' }, t('cat.' + category)),
+          timeText ? React.createElement('span', null, timeText) : null,
+          React.createElement('span', null, originText),
+          row.locked ? React.createElement('span', { className: 'gm-badge locked' }, t('panel.locked')) : null,
+        ),
+        editing
+          ? React.createElement(
+              React.Fragment,
+              null,
+              React.createElement('textarea', {
+                value: draft,
+                onChange: (e) => setDraft(e.target.value),
+              }),
+              React.createElement(
+                'div',
+                { className: 'gm-row' },
+                React.createElement(
+                  'select',
+                  { value: category, onChange: (e) => setCategory(e.target.value) },
+                  CATEGORIES.map((c) =>
+                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  ),
+                ),
+                React.createElement(
+                  'button',
+                  { className: 'gm-btn primary', disabled: busy || draft.trim() === '', onClick: save },
+                  t('panel.save'),
+                ),
+                React.createElement(
+                  'button',
+                  {
+                    className: 'gm-btn',
+                    disabled: busy,
+                    onClick: () => {
+                      setEditing(false)
+                      setDraft(String(row.text ?? ''))
+                      setCategory(CATEGORIES.includes(row.category) ? row.category : 'other')
+                      setErr('')
+                    },
+                  },
+                  t('panel.cancel'),
+                ),
+              ),
+            )
+          : React.createElement('div', { className: 'gm-text' }, String(row.text ?? '')),
+        !editing && !readOnly
+          ? React.createElement(
+              'div',
+              { className: 'gm-row' },
+              React.createElement(
+                'button',
+                { className: 'gm-btn', disabled: busy, onClick: () => setEditing(true) },
+                t('panel.edit'),
+              ),
+              React.createElement(
+                'button',
+                { className: 'gm-btn', disabled: busy, onClick: archive },
+                t('panel.archive'),
+              ),
+            )
+          : null,
+        err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+      )
+    }
+
+    /** 设置页主体。 */
+    const MemoryPanel = ({ t }) => {
+      const [tab, setTab] = React.useState('organized')
+      const [rows, setRows] = React.useState([])
+      const [loading, setLoading] = React.useState(true)
+      const [err, setErr] = React.useState('')
+      const [draft, setDraft] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+
+      // 版本号:每次刷新递增,用来丢弃乱序返回的旧结果
+      const seq = React.useRef(0)
+
+      const load = React.useCallback(
+        async (scope) => {
+          const mine = ++seq.current
+          setLoading(true)
+          setErr('')
+          try {
+            const out = await api('/list?scope=' + encodeURIComponent(scope))
+            if (mine !== seq.current) return
+            setRows(Array.isArray(out && out.rows) ? out.rows : [])
+          } catch (error) {
+            if (mine !== seq.current) return
+            setErr(t('panel.errLoad', { msg: (error && error.message) || '' }))
+            setRows([])
+          } finally {
+            if (mine === seq.current) setLoading(false)
+          }
+        },
+        [t],
+      )
+
+      React.useEffect(() => {
+        load(tab)
+      }, [tab, load])
+
+      const add = async () => {
+        const text = draft.trim()
+        if (text === '' || busy) return
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/remember', { text })
+          setDraft('')
+          await load(tab)
+        } catch (error) {
+          setErr(t('panel.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const emptyText =
+        tab === 'raw'
+          ? t('panel.empty.raw')
+          : tab === 'archive'
+            ? t('panel.empty.archive')
+            : t('panel.empty.organized')
+
+      return React.createElement(
+        'div',
+        { className: 'gm-panel' },
+        React.createElement('div', { className: 'gm-count' }, t('panel.subtitle')),
+        React.createElement(
+          'div',
+          { className: 'gm-tabs' },
+          ['organized', 'raw', 'archive'].map((key) =>
+            React.createElement(
+              'button',
+              { key, className: 'gm-tab' + (tab === key ? ' on' : ''), onClick: () => setTab(key) },
+              t('panel.tab.' + key),
+            ),
+          ),
+          React.createElement(
+            'button',
+            {
+              className: 'gm-btn',
+              style: { marginLeft: 'auto' },
+              disabled: loading,
+              onClick: () => load(tab),
+            },
+            t('panel.refresh'),
+          ),
+        ),
+        loading
+          ? React.createElement('div', { className: 'gm-empty' }, t('panel.loading'))
+          : rows.length === 0
+            ? React.createElement('div', { className: 'gm-empty' }, emptyText)
+            : rows.map((row) =>
+                React.createElement(MemoryCard, {
+                  key: row.id,
+                  row,
+                  t,
+                  readOnly: tab === 'archive',
+                  onChanged: () => load(tab),
+                }),
+              ),
+        tab === 'organized'
+          ? React.createElement(
+              'div',
+              { className: 'gm-card' },
+              React.createElement('textarea', {
+                value: draft,
+                placeholder: t('panel.addPlaceholder'),
+                onChange: (e) => setDraft(e.target.value),
+              }),
+              React.createElement(
+                'div',
+                { className: 'gm-row' },
+                React.createElement(
+                  'button',
+                  { className: 'gm-btn primary', disabled: busy || draft.trim() === '', onClick: add },
+                  t('panel.add'),
+                ),
+              ),
+            )
+          : null,
+        err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement('div', { className: 'gm-count' }, t('panel.storePath')),
+      )
+    }
+
+    return {
+      inject: ['slots', 'locale'],
+      apply(ctx) {
+        ensureCss()
+
+        // 中英双语基线一次注册。`locale.register(ns, dicts)` 是宿主认的两参形式。
+        ctx.effect(() => ctx.locale.register(NS, DICT), `${NS}: dictionaries`)
+        const t = makeT(ctx.locale)
+
+        // 1) 「记住」按钮。order 20 排在官方反馈按钮(10)右边。
+        ctx.slots.inject('conversation.chat.assistant-actions', () =>
+          ctx.slots.register(
+            { name: 'conversation.chat.assistant-actions', id: 'global-memory', order: 20, locale: NS },
+            (props) =>
+              React.createElement(RememberAction, {
+                messageId: props && props.messageId,
+                sessionId: (props && (props.sessionId || (props.session && props.session.id))) || '',
+                t,
+                enabled: true,
+              }),
+          ),
+        )
+
+        // 2) 「Agent 记忆」设置页。order 24 夹在 agent-persona(22)和 memes(25)之间。
+        //    label 传 thunk:宿主每次投影都重读,切语言自动跟随,不必重新注册。
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register(
+            { name: 'settings.section', id: 'agent-memory', order: 24, label: () => t('panel.title'), locale: NS },
+            () => React.createElement(MemoryPanel, { t }),
+          ),
+        )
+      },
+    }
+  }
+})() })

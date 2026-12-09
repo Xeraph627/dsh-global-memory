@@ -43,6 +43,11 @@ function makeCtx() {
 
   const ctx = {
     logger: { info() {}, warn() {}, error() {}, debug() {} },
+    /**
+     * `ctx.get()` 是 Cordis 的真实 API,插件用它**可选地**取 webServer / sessionQuery。
+     * 这里的假 ctx 一律返回 undefined:正好覆盖「宿主没装 webServer」的降级路径。
+     */
+    get: () => undefined,
     tools: {
       register(tool) {
         tools.set(tool.name, tool)

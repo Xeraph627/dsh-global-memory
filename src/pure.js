@@ -282,3 +282,62 @@ export function renderHint(newRows, options = {}) {
     `需要全文用 memory_search 查；和当前对话冲突时以当前对话为准。`
   return text.length <= maxChars ? text : text.slice(0, maxChars - 1) + '…'
 }
+
+/**
+ * 从一条消息的 content 块里抽纯文本。
+ *
+ * 只要 text 块:reasoning 是模型的内心戏,不该进记忆;image/file 没有文字;
+ * tool-call 的参数是代码不是结论。按钮记的是「这句回复值得记」,不是整条消息。
+ * @param {unknown} blocks 消息的 content(数组或单个块)
+ * @returns {string} 用空行连接的纯文本
+ */
+export function extractTextFromBlocks(blocks) {
+  if (typeof blocks === 'string') return blocks
+  if (!Array.isArray(blocks)) return ''
+  const parts = []
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type !== 'text') continue
+    if (typeof block.text === 'string' && block.text !== '') parts.push(block.text)
+  }
+  return parts.join('\n\n').trim()
+}
+
+/**
+ * 把一段回复裁成适合长期记忆的正文。
+ *
+ * 点「记住」记的是整条回复,而回复常常有引用块、大段代码、表格。
+ * 这些内容放进跨会话记忆后,每轮注入都在为它们付 token,收益极低。
+ * 所以:去掉围栏代码块与行内代码、去掉表格行、折叠空白,再按字数截断。
+ *
+ * 注意这不是「提炼」——提炼要模型,那是 AI 整理的事。这里只做无损语义的裁剪,
+ * 裁完还要让用户能改(按钮写入后可在设置页编辑)。
+ * @param {string} text 原始正文
+ * @param {{ maxChars?: number }} [options]
+ * @returns {{ text: string, truncated: boolean }} 裁剪结果
+ */
+export function condenseForMemory(text, options = {}) {
+  const maxChars = Math.max(40, Number(options.maxChars) || 400)
+  const source = typeof text === 'string' ? text : ''
+  const condensed = source
+    .replace(/\r\n?/g, '\n')
+    // 围栏代码块整块丢掉(含 ```js / ~~~ 两种围栏)
+    .replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gm, '')
+    // 行内代码只留内容,去掉反引号
+    .replace(/`([^`\n]+)`/g, '$1')
+    // Markdown 表格行对长期记忆没意义
+    .replace(/^[ \t]*\|.*\|[ \t]*$/gm, '')
+    // 标题、列表前缀的符号留着无益
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, '')
+    .replace(/^[ \t]*[-*+][ \t]+/gm, '')
+    .replace(/^[ \t]*>[ \t]?/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  if (condensed === '') return { text: '', truncated: false }
+  if (condensed.length <= maxChars) return { text: condensed, truncated: false }
+  // 尽量在句子边界断开,断不开就硬截
+  const slice = condensed.slice(0, maxChars)
+  const boundary = Math.max(slice.lastIndexOf('。'), slice.lastIndexOf('\n'), slice.lastIndexOf('. '))
+  const cut = boundary > maxChars * 0.5 ? slice.slice(0, boundary + 1) : slice
+  return { text: cut.trim() + '…', truncated: true }
+}

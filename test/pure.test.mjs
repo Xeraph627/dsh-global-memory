@@ -2,6 +2,8 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   MAX_TEXT_CHARS,
+  condenseForMemory,
+  extractTextFromBlocks,
   normalizeCategory,
   normalizeText,
   scanSecrets,
@@ -157,4 +159,58 @@ test('renderHint 超长时硬截断', () => {
   const many = Array.from({ length: 40 }, (_, i) => ({ category: ['user', 'project', 'rule', 'fact', 'meme', 'other'][i % 6] }))
   const hint = renderHint(many, { maxChars: 80 })
   assert.ok(hint.length <= 80)
+})
+
+test('extractTextFromBlocks 只取 text 块', () => {
+  assert.equal(extractTextFromBlocks('直接字符串'), '直接字符串')
+  assert.equal(
+    extractTextFromBlocks([
+      { type: 'reasoning', text: '内心戏不该进记忆' },
+      { type: 'text', text: '第一段' },
+      { type: 'tool-call', id: 'c1', name: 'x', arguments: '{}' },
+      { type: 'text', text: '第二段' },
+    ]),
+    '第一段\n\n第二段',
+  )
+  // 边界:非数组、空数组、脏数据都不炸
+  assert.equal(extractTextFromBlocks(null), '')
+  assert.equal(extractTextFromBlocks([]), '')
+  assert.equal(extractTextFromBlocks([null, 42, { type: 'text' }]), '')
+})
+
+test('condenseForMemory 丢掉代码块和表格', () => {
+  const reply = [
+    '结论:改用 pre-step 插消息。',
+    '',
+    '```js',
+    'const x = 1',
+    '```',
+    '',
+    '| 方案 | 结果 |',
+    '| --- | --- |',
+    '| A | 不行 |',
+    '',
+    '行内 `code` 保留内容。',
+  ].join('\n')
+  const out = condenseForMemory(reply, { maxChars: 400 })
+  assert.ok(out.text.includes('结论'), out.text)
+  assert.ok(!out.text.includes('const x'), '代码块该被丢掉')
+  assert.ok(!out.text.includes('| A |'), '表格该被丢掉')
+  assert.ok(out.text.includes('code'), '行内代码保留内容')
+  assert.equal(out.truncated, false)
+})
+
+test('condenseForMemory 按句子边界截断', () => {
+  const long = '第一句话。'.repeat(60)
+  const out = condenseForMemory(long, { maxChars: 100 })
+  assert.equal(out.truncated, true)
+  assert.ok(out.text.length <= 101, `实际 ${out.text.length}`)
+  assert.ok(out.text.endsWith('…'))
+  // 应该断在句号后,而不是把句子劈成两半
+  assert.ok(out.text.slice(0, -1).endsWith('。'), out.text.slice(-10))
+})
+
+test('condenseForMemory 全是代码时返回空,让调用方拒写', () => {
+  const onlyCode = '```py\nprint(1)\n```'
+  assert.equal(condenseForMemory(onlyCode).text, '')
 })

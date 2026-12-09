@@ -25,6 +25,7 @@ import {
   renderMemoryBlock,
 } from './src/pure.js'
 import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
+import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
 import { MemoryStore, REJECT, WriteLimiter } from './src/store.js'
 
 /** Cordis 插件名,同时是 source.kind 与日志标签。 */
@@ -33,6 +34,9 @@ export const name = 'global-memory'
 /**
  * 依赖的服务。`storageDomain` 缺了插件不激活(不抛错),
  * 这样在没装存储栈的 profile 里也不会炸。
+ *
+ * `webServer` / `sessionQuery` **故意不放进 inject**:它们只在 Web GUI 里存在,
+ * 缺了也不该让整套记忆工具失效。实现里用 `ctx.get()` 取,取不到就跳过界面相关部分。
  */
 export const inject = ['tools', 'storageDomain']
 
@@ -70,6 +74,10 @@ export const Config = z.object({
     .boolean()
     .default(false)
     .description('会话中途有新记忆时,在下一步之前补一条提示。关闭时中途写入完全静默。'),
+  allowLanAccess: z
+    .boolean()
+    .default(false)
+    .description('允许局域网内的设备调用记忆库接口。默认只认本机回环地址 —— 记忆是隐私数据,别随手放开。'),
 })
 
 /**
@@ -97,6 +105,7 @@ export function apply(ctx, config) {
     injectBudgetChars: Math.max(200, Number(config?.injectBudgetChars) || 4000),
     maxWritesPerTurn: Math.max(1, Number(config?.maxWritesPerTurn) || DEFAULT_MAX_WRITES_PER_TURN),
     hintEnabled: config?.hintEnabled === true,
+    allowLanAccess: config?.allowLanAccess === true,
   }
   const logger = ctx.logger ?? console
 
@@ -312,6 +321,191 @@ export function apply(ctx, config) {
       },
     }),
   )
+
+  // ---------- 界面接口(给 Web GUI 的按钮和设置页用) ----------
+
+  /**
+   * 界面接口的路径前缀。客户端 bundle 里写死同一个常量;
+   * 改这里必须同步改 client.js 的 API_BASE。
+   */
+  const API_BASE = '/dsh-global-memory-api'
+
+  /**
+   * 包一层:统一处理非本机拒绝、方法限制、异常兜底。
+   *
+   * `webServer.register` 在同一 (kind,path) 上重复注册会**抛错**,
+   * 所以必须在 `ctx.effect` 里注册 —— 插件重载时先拿到 disposer 再重新注册,
+   * 否则二次 apply 直接炸(issue #20 的坑)。
+   *
+   * @param {any} webServer 宿主 HTTP 载体
+   * @param {string} suffix 路由后缀
+   * @param {(body: any, req: any) => Promise<{ status?: number, body: any }>} handler 处理体
+   * @returns {() => void} disposer
+   */
+  function route(webServer, suffix, handler) {
+    return webServer.register({
+      kind: 'exact',
+      path: API_BASE + suffix,
+      async handler(req, res) {
+        if (denyNonLoopback(req, res, cfg.allowLanAccess)) return
+        try {
+          // GET 允许带查询串;写操作要 POST
+          const url = new URL(String(req.url || '/'), 'http://localhost')
+          const query = Object.fromEntries(url.searchParams.entries())
+          let body = query
+          if (req.method === 'POST') {
+            body = { ...query, ...(await readJsonBody(req)) }
+          } else if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: 'method not allowed' })
+            return
+          }
+          const out = await handler(body, req)
+          sendJson(res, out.status ?? 200, out.body)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          logger.error?.(`[${name}] 接口 ${suffix} 失败: ${message}`)
+          sendJson(res, 400, { ok: false, error: message })
+        }
+      },
+    })
+  }
+
+  /**
+   * 读会话表面,按 messageId 取回复正文。
+   * @param {string} sessionId 会话 id
+   * @param {string} messageId 消息 id
+   * @returns {Promise<string>} 正文(空串 = 取不到)
+   */
+  async function messageTextFor(sessionId, messageId) {
+    const sessionQuery = ctx.get('sessionQuery')
+    if (!sessionQuery || !sessionId || !messageId) return ''
+    try {
+      const surface = await sessionQuery.readSurface(sessionId)
+      return textOfMessage(surface?.events, messageId)
+    } catch (error) {
+      logger.error?.(`[${name}] 读会话表面失败: ${error instanceof Error ? error.message : String(error)}`)
+      return ''
+    }
+  }
+
+  /**
+   * 把一条正文写进正式条目。
+   *
+   * 「记住」按钮表达的是用户明确的「这条我要」,所以直接进 organized,
+   * 既不像模型写入那样先堆在 raw 里等整理,也默认 `locked`,
+   * 免得下次 AI 整理把它改写掉。
+   *
+   * @param {object} input
+   * @param {string} input.text 正文
+   * @param {string} [input.category] 分类
+   * @param {string} [input.sessionId] 来源会话
+   * @param {string} [input.messageId] 来源消息
+   * @returns {Promise<{ ok: boolean, id?: string, text?: string, reason?: string, message?: string }>}
+   */
+  async function rememberAsUser(input) {
+    const s = await needStore()
+    const result = await s.write({
+      text: input.text,
+      category: safeCategory(input.category),
+      origin: 'user',
+      into: 'organized',
+      sessionId: input.sessionId,
+      messageId: input.messageId,
+      profile: process.env.DSH_PROFILE,
+      locked: true,
+    })
+    if (!result.ok) {
+      return {
+        ok: false,
+        reason: result.reason,
+        message: explainReject(result.reason, result.detail),
+      }
+    }
+    return { ok: true, id: result.id, text: result.entry.text }
+  }
+
+  // 只有 Web GUI 里才有 webServer。没有就整个界面层跳过,工具照常可用。
+  const webServer = ctx.get('webServer')
+  if (webServer) {
+    ctx.effect(
+      () =>
+        route(webServer, '/remember', async (body) => {
+          const messageId = typeof body?.messageId === 'string' ? body.messageId : ''
+          const sessionId = typeof body?.sessionId === 'string' ? body.sessionId : ''
+          // 正文可以显式传(用户在编辑框里改过的),否则按 messageId 去会话里找
+          let raw = typeof body?.text === 'string' ? body.text : ''
+          if (raw === '') {
+            // 两个 id 都没给,这是调用方的错,不是「消息找不到」
+            if (sessionId === '' || messageId === '') {
+              return { status: 400, body: { ok: false, error: 'missing-id' } }
+            }
+            raw = await messageTextFor(sessionId, messageId)
+          }
+          if (raw === '') {
+            return { status: 404, body: { ok: false, error: 'message-not-found' } }
+          }
+          const prepared = prepareRememberText(raw)
+          if (prepared.text === '') {
+            return { status: 400, body: { ok: false, error: 'empty-after-condense' } }
+          }
+          const saved = await rememberAsUser({
+            text: prepared.text,
+            category: body?.category,
+            sessionId,
+            messageId,
+          })
+          return { status: saved.ok ? 200 : 409, body: { ...saved, truncated: prepared.truncated } }
+        }),
+      `${name}: route/remember`,
+    )
+
+    ctx.effect(
+      () =>
+        route(webServer, '/list', async (body) => {
+          const s = await needStore()
+          const scope = body?.scope === 'raw' ? 'raw' : body?.scope === 'archive' ? 'archive' : 'organized'
+          const rows =
+            scope === 'raw'
+              ? s.listRaw()
+              : scope === 'archive'
+                ? [...s.archive.entries()].map(([, v]) => v)
+                : s.listOrganized()
+          return { body: { ok: true, scope, rows, stats: s.stats() } }
+        }),
+      `${name}: route/list`,
+    )
+
+    ctx.effect(
+      () =>
+        route(webServer, '/update', async (body) => {
+          const s = await needStore()
+          const id = typeof body?.id === 'string' ? body.id : ''
+          if (id === '') return { status: 400, body: { ok: false, error: 'missing-id' } }
+          const patch = {}
+          if (typeof body?.text === 'string') patch.text = body.text
+          if (typeof body?.category === 'string') patch.category = safeCategory(body.category)
+          const r = await s.updateEntry(id, patch)
+          return { status: r.ok ? 200 : 404, body: r }
+        }),
+      `${name}: route/update`,
+    )
+
+    ctx.effect(
+      () =>
+        route(webServer, '/archive', async (body) => {
+          const s = await needStore()
+          const id = typeof body?.id === 'string' ? body.id : ''
+          if (id === '') return { status: 400, body: { ok: false, error: 'missing-id' } }
+          const r = await s.archiveEntry(id)
+          return { status: r.ok ? 200 : 404, body: r }
+        }),
+      `${name}: route/archive`,
+    )
+
+    logger.info?.(`[${name}] 界面接口已挂在 ${API_BASE}`)
+  } else {
+    logger.info?.(`[${name}] 没有 webServer(不是 Web GUI),界面接口跳过`)
+  }
 
   // ---------- 系统提示注入(首轮,按 session 冻结) ----------
 
