@@ -203,6 +203,50 @@ test('rollbackTo 恢复某一代', async () => {
   assert.equal((await store.rollbackTo('gen-不存在')).reason, 'generation-not-found')
 })
 
+test('listGenerations 只给元信息,最新的在前', async () => {
+  const { store } = makeStore()
+  assert.deepEqual(store.listGenerations(), [])
+
+  await store.write({ text: '旧的一批', into: 'organized' })
+  const r1 = await store.replaceOrganized([{ text: '新的一批' }])
+  const gens = store.listGenerations()
+  assert.equal(gens.length, 1)
+  assert.equal(gens[0].id, r1.generationId)
+  assert.equal(gens[0].count, 1)
+  // 只给元信息,不把正文塞进列表 —— 界面不需要,几百条会白传
+  assert.equal(gens[0].entries, undefined)
+})
+
+test('writeMany 单条被拒不中断整批', async () => {
+  const { store } = makeStore()
+  const r = await store.writeMany([
+    { text: '正常的一条', category: 'user' },
+    { text: '   ', category: 'user' },
+    { text: '正常的另一条' },
+    { text: '正常的一条', category: 'user' },
+  ])
+  assert.equal(r.written, 2)
+  assert.equal(r.rejected, 2)
+  assert.equal(r.reasons.empty, 1)
+  assert.equal(r.reasons.duplicate, 1)
+  assert.equal(store.listRaw().length, 2)
+})
+
+test('writeMany 全部被拒时 ok 为 false', async () => {
+  const { store } = makeStore()
+  const r = await store.writeMany([{ text: '' }, { text: '  ' }])
+  assert.equal(r.ok, false)
+  assert.equal(r.written, 0)
+  assert.equal(r.rejected, 2)
+})
+
+test('writeMany 默认进 raw,不会污染正式条目', async () => {
+  const { store } = makeStore()
+  await store.writeMany([{ text: '导入的一条' }])
+  assert.equal(store.listOrganized().length, 0)
+  assert.equal(store.listRaw().length, 1)
+})
+
 test('stats 反映三张表', async () => {
   const { store } = makeStore()
   assert.deepEqual(store.stats(), {

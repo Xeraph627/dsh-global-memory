@@ -248,6 +248,49 @@ export class MemoryStore {
   }
 
   /**
+   * 批量写入(旧记忆导入走这条)。
+   *
+   * 和 `write` 的区别:单条被拒**不**中断整批,而是记进 `rejected`。
+   * 导入的是用户手上的存量数据,一批几百条里有一两条重复/超长很正常,
+   * 为了一条把其余全丢掉才是真的糟。这一点和 AI 整理的全批拒绝相反 ——
+   * 整理结果是模型生成的,用户不会逐条核;导入的是用户自己的东西,
+   * 少了哪条他看得出来。
+   *
+   * @param {Array<{ text: string, category?: string }>} entries 待写条目
+   * @param {{ into?: string, origin?: string }} [options] 落层与来源
+   * @returns {Promise<{ ok: boolean, written: number, rejected: number, reasons: Record<string, number>, ids: string[] }>}
+   */
+  async writeMany(entries, options = {}) {
+    const list = Array.isArray(entries) ? entries : []
+    const into = options.into === 'organized' ? 'organized' : 'raw'
+    const origin = typeof options.origin === 'string' ? options.origin : 'import'
+
+    let written = 0
+    /** @type {Record<string, number>} */
+    const reasons = {}
+    /** @type {string[]} */
+    const ids = []
+
+    for (const item of list) {
+      const r = await this.write({
+        text: item?.text,
+        category: item?.category,
+        into,
+        origin,
+      })
+      if (r.ok) {
+        written += 1
+        if (r.id) ids.push(r.id)
+      } else {
+        const key = String(r.reason || 'unknown')
+        reasons[key] = (reasons[key] || 0) + 1
+      }
+    }
+
+    return { ok: written > 0, written, rejected: list.length - written, reasons, ids }
+  }
+
+  /**
    * 归档:从 organized 拿掉,放进 archive。文件不删,可恢复。
    * @param {string} id 条目 id
    * @returns {Promise<{ ok: boolean, reason?: string, entry?: object }>}
@@ -381,6 +424,25 @@ export class MemoryStore {
       // 所以只更新时间戳。
     })
     return { ok: true, restored: (target.entries || []).length }
+  }
+
+  /**
+   * 列出可回退的快照(最新在前)。只给元信息 —— 正文可能有几百条,
+   * 界面只需要「什么时候、几条」就能让用户决定回不退。
+   * @returns {Array<{ id: string, createdAt: number, count: number, by: string }>}
+   */
+  listGenerations() {
+    const state = this.domain.global.get()
+    const generations = Array.isArray(state?.organizationGenerations) ? state.organizationGenerations : []
+    return generations
+      .map((g) => ({
+        id: String(g?.id || ''),
+        createdAt: Number(g?.createdAt) || 0,
+        count: Array.isArray(g?.entries) ? g.entries.length : 0,
+        by: typeof g?.by === 'string' ? g.by : 'user',
+      }))
+      .filter((g) => g.id !== '')
+      .reverse()
   }
 
   /** @returns {{ lastOrganizedAt: number, generations: number, organizedCount: number, rawCount: number, archiveCount: number }} */

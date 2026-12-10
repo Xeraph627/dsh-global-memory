@@ -218,7 +218,7 @@ function makeDocument(log) {
  * 在沙箱里跑 client.js,返回它交出的模块定义。
  * `fetchImpl` 用来注入假响应。
  */
-function loadBundle({ fetchImpl } = {}) {
+function loadBundle({ fetchImpl, confirmImpl } = {}) {
   const log = { styles: [], sets: [], fetches: [], registered: [] }
   const doc = makeDocument(log)
   const React = makeReact(log)
@@ -248,6 +248,8 @@ function loadBundle({ fetchImpl } = {}) {
     location: { href: 'http://127.0.0.1:8080/' },
     document: doc,
   }
+  // 浏览器里一定有 confirm,vm 沙箱里没有 —— 想测二次确认就得显式注入
+  if (typeof confirmImpl === 'function') sandbox.confirm = confirmImpl
   sandbox.window = sandbox
   sandbox.window.__ModuleLoader__ = {
     load(def) {
@@ -580,4 +582,259 @@ test('AI 整理:没有流水时给一句提示而不是报错', async () => {
   const text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('没有待整理的流水条目'), '要说人话:' + text)
   assert.ok(!text.includes('失败'), '这不是错误')
+})
+
+// ---------- 回退界面 ----------
+
+test('回退:列出快照,点回退会二次确认后调 rollback', async () => {
+  /** 装一套环境,confirm 的返回由参数决定。 */
+  const boot = async (answer) => {
+    const seen = []
+    const confirms = []
+    const { mod, log, React } = loadBundle({
+      confirmImpl: (msg) => {
+        confirms.push(msg)
+        return answer
+      },
+      fetchImpl: async (url, init) => {
+        seen.push({ url, init })
+        if (url.includes('/organize/rollback')) {
+          return jsonResponse(200, { ok: true, restored: 2, stats: { organizedCount: 2 } })
+        }
+        return jsonResponse(200, {
+          ok: true,
+          rows: [],
+          stats: {},
+          generations: [{ id: 'gen-a', createdAt: 1_700_000_000_000, count: 2, by: 'user' }],
+        })
+      },
+    })
+    const { ctx } = makeCtx(log)
+    mod.apply(ctx)
+    const section = log.registered.find((r) => r.opts.name === 'settings.section')
+    React.render(section.Component({ close() {} }))
+    React.flushEffects()
+    await new Promise((r) => setTimeout(r, 10))
+    return { seen, confirms, React, section }
+  }
+
+  // 1) 用户点「取消」→ 不发请求
+  const denied = await boot(false)
+  const deniedBtn = buttonByText(denied.React.render(denied.section.Component({ close() {} })), '回退到这一代')
+  assert.ok(deniedBtn, '要有回退按钮')
+  await deniedBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(denied.confirms.length, 1, '必须问一次')
+  assert.equal(
+    denied.seen.filter((s) => s.url.includes('/organize/rollback')).length,
+    0,
+    '取消确认就不该回退',
+  )
+
+  // 2) 用户确认 → 发请求,并给出完成提示
+  const agreed = await boot(true)
+  await buttonByText(agreed.React.render(agreed.section.Component({ close() {} })), '回退到这一代').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const rolls = agreed.seen.filter((s) => s.url.includes('/organize/rollback'))
+  assert.equal(rolls.length, 1)
+  assert.equal(JSON.parse(rolls[0].init.body).generationId, 'gen-a')
+
+  const text = textOf(agreed.React.render(agreed.section.Component({ close() {} })))
+  assert.ok(text.includes('已回退'), '要告诉用户回退完成了:' + text)
+})
+
+test('回退:没有快照时说一句而不是空白', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async () => jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] }),
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('还没有可回退的快照'), text)
+})
+
+// ---------- 旧记忆导入界面 ----------
+
+test('导入:粘贴文本 → 预览 → 确认才落盘,默认进 raw', async () => {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init })
+      if (url.includes('/import/preview')) {
+        return jsonResponse(200, {
+          ok: true,
+          format: 'text',
+          dropped: 0,
+          entries: [{ text: '旧记忆一', category: 'other' }, { text: '旧记忆二', category: 'other' }],
+        })
+      }
+      if (url.includes('/import/apply')) {
+        return jsonResponse(200, { ok: true, written: 2, rejected: 0, stats: {} })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 填文本
+  let tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea' && n.props.placeholder === '一行一条,或空行分段,或者粘一整个 JSON')[0]
+  assert.ok(area, '要有粘贴框')
+  area.props.onChange({ target: { value: '旧记忆一\n\n旧记忆二' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  // 预览
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 关键:预览阶段没有任何 apply 请求
+  assert.equal(seen.filter((s) => s.url.includes('/import/apply')).length, 0, '预览时绝不能落盘')
+
+  tree = React.render(section.Component({ close() {} }))
+  const previews = seen.filter((s) => s.url.includes('/import/preview'))
+  assert.equal(previews.length, 1)
+  assert.equal(JSON.parse(previews[0].init.body).text, '旧记忆一\n\n旧记忆二')
+
+  // 预览出的条目可编辑
+  assert.ok(
+    find(tree, (n) => n.type === 'textarea' && n.props.value === '旧记忆一')[0],
+    '预览的条目要能改',
+  )
+
+  // 确认导入
+  await buttonByText(tree, '导入这 2 条').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const applies = seen.filter((s) => s.url.includes('/import/apply'))
+  assert.equal(applies.length, 1)
+  assert.deepEqual(JSON.parse(applies[0].init.body).entries, [
+    { text: '旧记忆一', category: 'other' },
+    { text: '旧记忆二', category: 'other' },
+  ])
+})
+
+test('导入:给定的文件路径会原样上送', async () => {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init })
+      if (url.includes('/import/preview')) {
+        return jsonResponse(200, { ok: true, format: 'json', dropped: 0, entries: [{ text: 'A', category: 'other' }] })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const input = find(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  assert.ok(input, '要有文件路径输入框')
+  input.props.onChange({ target: { value: 'C:\\backup\\old.json' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const preview = seen.find((s) => s.url.includes('/import/preview'))
+  assert.equal(JSON.parse(preview.init.body).path, 'C:\\backup\\old.json')
+  assert.equal(JSON.parse(preview.init.body).text, '')
+})
+
+test('导入:文件找不到了要说人话', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/import/preview')) {
+        return jsonResponse(400, { ok: false, error: 'file-not-found' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const input = find(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  input.props.onChange({ target: { value: 'C:\\nope.json' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('找不到这个文件'), text)
+})
+
+test('导入:什么都没填时先拦下来,不发请求', async () => {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      seen.push(url)
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(seen.filter((u) => u.includes('/import/preview')).length, 0)
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('先给个文件路径'), text)
+})
+
+test('导入:解不出条目时说人话而不是报错', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/import/preview')) {
+        return jsonResponse(200, { ok: false, error: 'nothing-parsed', format: 'text' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea' && n.props.placeholder === '一行一条,或空行分段,或者粘一整个 JSON')[0]
+  area.props.onChange({ target: { value: '- \n- ' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('没能从里面认出记忆条目'), text)
 })

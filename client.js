@@ -96,6 +96,7 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
       '.gm-card .gm-meta{display:flex;gap:8px;align-items:center;font-size:11px;color:var(--dsw-alias-label-secondary);flex-wrap:wrap}',
       '.gm-card .gm-text{white-space:pre-wrap;word-break:break-word;line-height:1.65}',
       '.gm-card textarea{width:100%;box-sizing:border-box;min-height:70px;resize:vertical;font:inherit;line-height:1.6;padding:8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-card .gm-input{width:100%;box-sizing:border-box;font:inherit;line-height:1.6;padding:8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-card select{font:inherit;padding:3px 6px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-btn{font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-btn:disabled{opacity:.5;cursor:default}',
@@ -205,6 +206,43 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
         'org.nothing': '没有待整理的流水条目 —— 模型写入的记忆会先堆在那里。',
         'org.errDraft': '生成草稿失败:{msg}',
         'org.errApply': '保存失败:{msg}',
+
+        'roll.title': '回退',
+        'roll.desc': '每次确认整理都会留一代快照,最多 5 代。回退只影响正式条目,流水不动。',
+        'roll.none': '还没有可回退的快照。',
+        'roll.do': '回退到这一代',
+        'roll.confirm': '确定回退?当前正式条目会被这一代覆盖。',
+        'roll.done': '已回退,恢复 {n} 条。',
+        'roll.err': '回退失败:{msg}',
+
+        'imp.title': '导入旧记忆',
+        'imp.desc': '从别的记忆插件搬过来。给一个文件路径,或者直接把内容粘进来 —— 会自动识别 JSON 或按行切分。导入的条目先进待整理区,确认无误后再用上面的 AI 整理合并。',
+        'imp.pathLabel': '文件路径',
+        'imp.pathPlaceholder': '例如 C:\\Users\\你\\.dsh\\old-memory.json',
+        'imp.textLabel': '或者直接粘贴',
+        'imp.textPlaceholder': '一行一条,或空行分段,或者粘一整个 JSON',
+        'imp.preview': '读一下看看',
+        'imp.reading': '读取中…',
+        'imp.found': '识别到 {n} 条({format}格式)。检查一下,不想要的可以删掉。',
+        'imp.foundDropped': '识别到 {n} 条,另有 {m} 条超出上限未导入。',
+        'imp.apply': '导入这 {n} 条',
+        'imp.applying': '导入中…',
+        'imp.cancel': '放弃',
+        'imp.done': '已导入 {n} 条到待整理区。',
+        'imp.doneRejected': '已导入 {n} 条,{m} 条被跳过(重复或过长)。',
+        'imp.again': '再导一批',
+        'imp.errPreview': '读取失败:{msg}',
+        'imp.errApply': '导入失败:{msg}',
+        'imp.emptyInput': '先给个文件路径,或者粘点内容进来。',
+        'imp.nothing': '没能从里面认出记忆条目。试试一行一条,或者检查一下 JSON 结构。',
+        'imp.fileNotFound': '找不到这个文件。',
+        'imp.fileForbidden': '没有权限读这个文件。',
+        'imp.isDirectory': '这是一个目录,请指定具体文件。',
+        'imp.fileEmpty': '文件是空的。',
+        'imp.fileTooLarge': '文件太大了(超过 8MB)。',
+        'imp.readFailed': '读取失败:{msg}',
+        'imp.format.json': 'JSON',
+        'imp.format.text': '纯文本',
       },
       en: {
         'action.remember': 'Remember',
@@ -264,6 +302,43 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
         'org.nothing': 'Nothing pending — memories the model writes land there first.',
         'org.errDraft': 'Draft failed: {msg}',
         'org.errApply': 'Save failed: {msg}',
+
+        'roll.title': 'Roll back',
+        'roll.desc': 'Each confirmed organize keeps a snapshot, up to 5. Rolling back only affects organized entries; pending stays as is.',
+        'roll.none': 'No snapshots to roll back to yet.',
+        'roll.do': 'Roll back to this',
+        'roll.confirm': 'Roll back? Current organized entries will be replaced by this snapshot.',
+        'roll.done': 'Rolled back — {n} entries restored.',
+        'roll.err': 'Rollback failed: {msg}',
+
+        'imp.title': 'Import old memory',
+        'imp.desc': 'Bring memories over from another plugin. Give a file path, or paste the content — JSON is detected automatically, plain text is split by line. Imported entries go to pending first; use AI organize above to merge them once they look right.',
+        'imp.pathLabel': 'File path',
+        'imp.pathPlaceholder': 'e.g. C:\\Users\\you\\.dsh\\old-memory.json',
+        'imp.textLabel': 'Or paste directly',
+        'imp.textPlaceholder': 'One per line, blocks separated by blank lines, or a whole JSON blob',
+        'imp.preview': 'Read it',
+        'imp.reading': 'Reading…',
+        'imp.found': 'Found {n} entries ({format}). Check them; remove anything you do not want.',
+        'imp.foundDropped': 'Found {n} entries; {m} more exceeded the limit and were skipped.',
+        'imp.apply': 'Import these {n}',
+        'imp.applying': 'Importing…',
+        'imp.cancel': 'Discard',
+        'imp.done': 'Imported {n} entries into pending.',
+        'imp.doneRejected': 'Imported {n}; {m} skipped (duplicate or too long).',
+        'imp.again': 'Import another batch',
+        'imp.errPreview': 'Read failed: {msg}',
+        'imp.errApply': 'Import failed: {msg}',
+        'imp.emptyInput': 'Give a file path or paste something first.',
+        'imp.nothing': 'Could not find memory entries in there. Try one per line, or check the JSON shape.',
+        'imp.fileNotFound': 'File not found.',
+        'imp.fileForbidden': 'No permission to read that file.',
+        'imp.isDirectory': 'That is a directory — point at a file.',
+        'imp.fileEmpty': 'The file is empty.',
+        'imp.fileTooLarge': 'File is too large (over 8MB).',
+        'imp.readFailed': 'Read failed: {msg}',
+        'imp.format.json': 'JSON',
+        'imp.format.text': 'plain text',
       },
     }
 
@@ -626,6 +701,306 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
       return React.createElement('div', { className: 'gm-org' }, ...children)
     }
 
+    /**
+     * 回退区块:列出最近的整理快照,点一下就回到那一代。
+     *
+     * 快照列表来自 `/list` 返回的 `stats.generations`(只有元信息,不带正文),
+     * 这样不用为它单开一个接口。回退前要二次确认 —— 它会覆盖当前正式条目,
+     * 是不可逆操作里最容易被误点的那一类。
+     */
+    const RollbackBlock = ({ t, onRolledBack }) => {
+      const [gens, setGens] = React.useState([])
+      const [busy, setBusy] = React.useState('')
+      const [err, setErr] = React.useState('')
+      const [done, setDone] = React.useState('')
+
+      const load = React.useCallback(async () => {
+        try {
+          const out = await api('/list?scope=organized')
+          const list = out && Array.isArray(out.generations) ? out.generations : []
+          setGens(list)
+        } catch {
+          setGens([])
+        }
+      }, [])
+
+      React.useEffect(() => {
+        load()
+      }, [load])
+
+      const roll = async (id) => {
+        if (busy !== '') return
+        setErr('')
+        setDone('')
+        setBusy(id)
+        try {
+          const out = await api('/organize/rollback', { generationId: id })
+          const n = out && out.stats ? out.stats.organizedCount : 0
+          setDone(t('roll.done', { n }))
+          await load()
+          if (typeof onRolledBack === 'function') onRolledBack()
+        } catch (error) {
+          setErr(t('roll.err', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const children = [
+        React.createElement('div', { className: 'gm-orgtitle', key: 'title' }, t('roll.title')),
+        React.createElement('div', { className: 'gm-hint', key: 'desc' }, t('roll.desc')),
+      ]
+
+      if (gens.length === 0) {
+        children.push(React.createElement('div', { className: 'gm-hint', key: 'none' }, t('roll.none')))
+      } else {
+        for (const gen of gens) {
+          const when = gen.createdAt ? new Date(gen.createdAt).toLocaleString() : ''
+          const count = Number(gen.count) || 0
+          children.push(
+            React.createElement(
+              'div',
+              { className: 'gm-row', key: gen.id },
+              React.createElement('span', { className: 'gm-count' }, `${when} · ${count}`),
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-btn',
+                  style: { marginLeft: 'auto' },
+                  disabled: busy !== '',
+                  onClick: () => {
+                    if (typeof globalThis.confirm === 'function' && !globalThis.confirm(t('roll.confirm'))) return
+                    roll(gen.id)
+                  },
+                },
+                busy === gen.id ? t('org.applying') : t('roll.do'),
+              ),
+            ),
+          )
+        }
+      }
+
+      if (done) children.push(React.createElement('div', { className: 'gm-hint', key: 'done' }, done))
+      if (err) children.push(React.createElement('div', { className: 'gm-err', key: 'err' }, err))
+
+      return React.createElement('div', { className: 'gm-org' }, ...children)
+    }
+
+    /**
+     * 旧记忆导入区块:文件路径或粘贴文本 → 预览 → 确认导入。
+     *
+     * 两段式是刻意的:用户手上的旧数据格式不可控,直接吞进去很可能
+     * 解析成一堆垃圾条目。先给看,看完不满意可以取消,都是本地状态,
+     * 没点「导入」之前一条都不会落盘。
+     *
+     * 导入固定进 raw 待整理区 —— 旧记忆往往零散重复,直接进正式层会
+     * 污染注入内容;先进流水,想用再走一次 AI 整理。
+     */
+    const ImportBlock = ({ t, onImported }) => {
+      const [phase, setPhase] = React.useState('idle')
+      const [path, setPath] = React.useState('')
+      const [text, setText] = React.useState('')
+      const [entries, setEntries] = React.useState([])
+      const [meta, setMeta] = React.useState(null)
+      const [err, setErr] = React.useState('')
+      const [note, setNote] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+
+      /** 把宿主给的错误码翻成一句人话。 */
+      const explain = (code, fallback) => {
+        const map = {
+          'file-not-found': 'imp.fileNotFound',
+          'file-forbidden': 'imp.fileForbidden',
+          'is-directory': 'imp.isDirectory',
+          'file-empty': 'imp.fileEmpty',
+          'file-too-large': 'imp.fileTooLarge',
+          'nothing-parsed': 'imp.nothing',
+          'empty-input': 'imp.emptyInput',
+          'missing-input': 'imp.emptyInput',
+        }
+        const key = map[code]
+        return key ? t(key) : fallback
+      }
+
+      const preview = async () => {
+        if (busy) return
+        if (path.trim() === '' && text.trim() === '') {
+          setErr(t('imp.emptyInput'))
+          return
+        }
+        setBusy(true)
+        setErr('')
+        setNote('')
+        try {
+          const out = await api('/import/preview', { path: path.trim(), text })
+          if (out && out.ok) {
+            setEntries(Array.isArray(out.entries) ? out.entries : [])
+            setMeta({ format: out.format, dropped: out.dropped || 0 })
+            setPhase('review')
+          } else {
+            setErr(explain(out && out.error, t('imp.nothing')))
+          }
+        } catch (error) {
+          const payload = (error && error.payload) || {}
+          const msg = payload.message || (error && error.message) || ''
+          setErr(explain(payload.error, t('imp.errPreview', { msg })))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const apply = async () => {
+        if (busy || entries.length === 0) return
+        setBusy(true)
+        setErr('')
+        try {
+          const out = await api('/import/apply', { entries })
+          if (out && out.ok) {
+            const written = out.written || 0
+            const rejected = out.rejected || 0
+            setNote(
+              rejected > 0
+                ? t('imp.doneRejected', { n: written, m: rejected })
+                : t('imp.done', { n: written }),
+            )
+            setPhase('done')
+            setEntries([])
+            setPath('')
+            setText('')
+            if (typeof onImported === 'function') onImported()
+          } else {
+            setErr(t('imp.errApply', { msg: (out && out.message) || '' }))
+          }
+        } catch (error) {
+          setErr(t('imp.errApply', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const reset = () => {
+        setPhase('idle')
+        setEntries([])
+        setMeta(null)
+        setErr('')
+        setNote('')
+      }
+
+      const drop = (index) => {
+        setEntries((prev) => prev.filter((_, i) => i !== index))
+      }
+
+      const patch = (index, next) => {
+        setEntries((prev) => prev.map((e, i) => (i === index ? { ...e, ...next } : e)))
+      }
+
+      const children = [
+        React.createElement('div', { className: 'gm-orgtitle', key: 'title' }, t('imp.title')),
+        React.createElement('div', { className: 'gm-hint', key: 'desc' }, t('imp.desc')),
+      ]
+
+      if (phase === 'idle' || phase === 'done') {
+        if (phase === 'done' && note !== '') {
+          children.push(React.createElement('div', { className: 'gm-hint', key: 'note' }, note))
+        }
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-card', key: 'input' },
+            React.createElement('div', { className: 'gm-count' }, t('imp.pathLabel')),
+            React.createElement('input', {
+              className: 'gm-input',
+              type: 'text',
+              value: path,
+              placeholder: t('imp.pathPlaceholder'),
+              onChange: (e) => setPath(e.target.value),
+            }),
+            React.createElement('div', { className: 'gm-count', key: 'tl' }, t('imp.textLabel')),
+            React.createElement('textarea', {
+              value: text,
+              placeholder: t('imp.textPlaceholder'),
+              onChange: (e) => setText(e.target.value),
+            }),
+            React.createElement(
+              'div',
+              { className: 'gm-row' },
+              React.createElement(
+                'button',
+                { className: 'gm-btn primary', disabled: busy, onClick: preview },
+                busy ? t('imp.reading') : t('imp.preview'),
+              ),
+              phase === 'done'
+                ? React.createElement('button', { className: 'gm-btn', onClick: reset }, t('imp.again'))
+                : null,
+            ),
+          ),
+        )
+      }
+
+      if (phase === 'review') {
+        const formatLabel =
+          meta && meta.format === 'json' ? t('imp.format.json') : t('imp.format.text')
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-hint', key: 'found' },
+            meta && meta.dropped > 0
+              ? t('imp.foundDropped', { n: entries.length, m: meta.dropped })
+              : t('imp.found', { n: entries.length, format: formatLabel }),
+          ),
+        )
+
+        entries.forEach((entry, index) => {
+          children.push(
+            React.createElement(
+              'div',
+              { className: 'gm-card', key: 'e' + index },
+              React.createElement('textarea', {
+                value: entry.text,
+                onChange: (e) => patch(index, { text: e.target.value }),
+              }),
+              React.createElement(
+                'div',
+                { className: 'gm-row' },
+                React.createElement(
+                  'select',
+                  {
+                    value: entry.category,
+                    onChange: (e) => patch(index, { category: e.target.value }),
+                  },
+                  CATEGORIES.map((c) =>
+                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  ),
+                ),
+                React.createElement(
+                  'button',
+                  { className: 'gm-btn', style: { marginLeft: 'auto' }, onClick: () => drop(index) },
+                  t('org.drop'),
+                ),
+              ),
+            ),
+          )
+        })
+
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-row', key: 'actions' },
+            React.createElement(
+              'button',
+              { className: 'gm-btn primary', disabled: busy || entries.length === 0, onClick: apply },
+              busy ? t('imp.applying') : t('imp.apply', { n: entries.length }),
+            ),
+            React.createElement('button', { className: 'gm-btn', disabled: busy, onClick: reset }, t('imp.cancel')),
+          ),
+        )
+      }
+
+      if (err) children.push(React.createElement('div', { className: 'gm-err', key: 'err' }, err))
+
+      return React.createElement('div', { className: 'gm-org' }, ...children)
+    }
+
     /** 设置页主体。 */
     const MemoryPanel = ({ t }) => {
       const [tab, setTab] = React.useState('organized')
@@ -746,6 +1121,10 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement(OrganizeBlock, { t, onApplied: () => load('organized') }),
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement(RollbackBlock, { t, onRolledBack: () => load('organized') }),
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement(ImportBlock, { t, onImported: () => load('raw') }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement('div', { className: 'gm-count' }, t('panel.storePath')),
       )

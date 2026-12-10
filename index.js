@@ -14,6 +14,7 @@
 
 import z from '@deepseek-ai/schemastery'
 import { z as zod } from 'zod'
+import { readFile } from 'node:fs/promises'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -34,6 +35,7 @@ import {
   sortByCategory,
   ORGANIZE_SYSTEM_PROMPT,
 } from './src/organize.js'
+import { parseLegacyMemory } from './src/import.js'
 import { MemoryStore, REJECT, WriteLimiter } from './src/store.js'
 
 /** Cordis 插件名,同时是 source.kind 与日志标签。 */
@@ -407,6 +409,39 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 读一个用户指定的旧记忆文件。
+   *
+   * 只读用户明确给出的那一个路径,不扫目录、不猜位置 —— 每个记忆插件
+   * 存数据的文件名都不一样,自动扫描等于赌运气,猜错就是静默丢数据。
+   *
+   * 安全上:这是本机回环接口(见 `denyNonLoopback`),读的也是用户自己
+   * 指定的文件,和「打开一个文件」同级,不需要额外限制路径。
+   *
+   * 大小上限 8MB:够放任何正常规模的记忆备份,又能挡住误点大文件。
+   *
+   * @param {string} path 文件路径
+   * @returns {Promise<{ ok: boolean, text?: string, error?: string, message?: string }>}
+   */
+  async function readLegacyFile(path) {
+    const limit = 8 * 1024 * 1024
+    try {
+      const buffer = await readFile(path)
+      if (buffer.byteLength > limit) {
+        return { ok: false, error: 'file-too-large', message: `文件超过 ${Math.floor(limit / 1024 / 1024)}MB` }
+      }
+      const text = buffer.toString('utf8')
+      if (text.trim() === '') return { ok: false, error: 'file-empty' }
+      return { ok: true, text }
+    } catch (error) {
+      const code = error && typeof error === 'object' ? error.code : ''
+      if (code === 'ENOENT') return { ok: false, error: 'file-not-found' }
+      if (code === 'EACCES' || code === 'EPERM') return { ok: false, error: 'file-forbidden' }
+      if (code === 'EISDIR') return { ok: false, error: 'is-directory' }
+      return { ok: false, error: 'read-failed', message: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  /**
    * 把一条正文写进正式条目。
    *
    * 「记住」按钮表达的是用户明确的「这条我要」,所以直接进 organized,
@@ -638,7 +673,7 @@ export function apply(ctx, config) {
               : scope === 'archive'
                 ? [...s.archive.entries()].map(([, v]) => v)
                 : s.listOrganized()
-          return { body: { ok: true, scope, rows, stats: s.stats() } }
+          return { body: { ok: true, scope, rows, stats: s.stats(), generations: s.listGenerations() } }
         }),
       `${name}: route/list`,
     )
@@ -743,6 +778,69 @@ export function apply(ctx, config) {
           return { status: r.ok ? 200 : 404, body: { ...r, stats: r.ok ? s.stats() : undefined } }
         }),
       `${name}: route/organize-rollback`,
+    )
+
+    // --- 旧记忆导入:先预览,确认后才落盘 ---
+
+    ctx.effect(
+      () =>
+        route(webServer, '/import/preview', async (body) => {
+          let raw = ''
+          const path = typeof body?.path === 'string' ? body.path.trim() : ''
+          const text = typeof body?.text === 'string' ? body.text : ''
+
+          if (path !== '') {
+            // 用户明确给了路径才读盘。不猜、不扫描目录 ——
+            // 每个插件存数据的文件名都不一样,扫出来一堆无关文件反而更糟。
+            const info = await readLegacyFile(path)
+            if (!info.ok) return { status: 400, body: { ok: false, error: info.error, message: info.message } }
+            raw = info.text
+          } else if (text !== '') {
+            raw = text
+          } else {
+            return { status: 400, body: { ok: false, error: 'missing-input' } }
+          }
+
+          const parsed = parseLegacyMemory(raw)
+          if (parsed.entries.length === 0) {
+            return {
+              status: 200,
+              body: { ok: false, error: parsed.reason || 'nothing-parsed', format: parsed.format },
+            }
+          }
+          return {
+            body: {
+              ok: true,
+              format: parsed.format,
+              dropped: parsed.dropped,
+              entries: parsed.entries,
+              existing: (await needStore()).stats(),
+            },
+          }
+        }),
+      `${name}: route/import-preview`,
+    )
+
+    ctx.effect(
+      () =>
+        route(webServer, '/import/apply', async (body) => {
+          const s = await needStore()
+          const entries = Array.isArray(body?.entries) ? body.entries : null
+          if (entries === null) return { status: 400, body: { ok: false, error: 'missing-entries' } }
+          if (entries.length === 0) return { status: 400, body: { ok: false, error: 'empty-entries' } }
+
+          // 用户在预览里可能改过正文/分类,这里照样过写闸(规范化 + 密钥 + 去重)。
+          // 单条被拒不影响其余 —— 导入是自家存量数据,不该因为一条重复就全丢。
+          const result = await s.writeMany(
+            entries.map((e) => ({
+              text: typeof e?.text === 'string' ? e.text : '',
+              category: safeCategory(e?.category),
+            })),
+            { into: 'raw', origin: 'import' },
+          )
+          return { body: { ...result, stats: s.stats() } }
+        }),
+      `${name}: route/import-apply`,
     )
 
     logger.info?.(`[${name}] 界面接口已挂在 ${API_BASE}`)
