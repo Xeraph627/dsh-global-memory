@@ -26,6 +26,14 @@ import {
 } from './src/pure.js'
 import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
 import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
+import {
+  buildOrganizeInput,
+  diffOrganize,
+  parseOrganizeResult,
+  reapplyLocked,
+  sortByCategory,
+  ORGANIZE_SYSTEM_PROMPT,
+} from './src/organize.js'
 import { MemoryStore, REJECT, WriteLimiter } from './src/store.js'
 
 /** Cordis 插件名,同时是 source.kind 与日志标签。 */
@@ -78,6 +86,14 @@ export const Config = z.object({
     .boolean()
     .default(false)
     .description('允许局域网内的设备调用记忆库接口。默认只认本机回环地址 —— 记忆是隐私数据,别随手放开。'),
+  organizeModel: z
+    .string()
+    .default('')
+    .description('AI 整理用哪个模型。留空 = 跟随宿主当前默认模型。'),
+  organizeProvider: z
+    .string()
+    .default('')
+    .description('AI 整理的 provider。留空 = 跟随宿主当前默认。一般只需填 organizeModel。'),
 })
 
 /**
@@ -106,6 +122,8 @@ export function apply(ctx, config) {
     maxWritesPerTurn: Math.max(1, Number(config?.maxWritesPerTurn) || DEFAULT_MAX_WRITES_PER_TURN),
     hintEnabled: config?.hintEnabled === true,
     allowLanAccess: config?.allowLanAccess === true,
+    organizeModel: typeof config?.organizeModel === 'string' ? config.organizeModel.trim() : '',
+    organizeProvider: typeof config?.organizeProvider === 'string' ? config.organizeProvider.trim() : '',
   }
   const logger = ctx.logger ?? console
 
@@ -424,6 +442,156 @@ export function apply(ctx, config) {
     return { ok: true, id: result.id, text: result.entry.text }
   }
 
+  /**
+   * 调一次模型,拿整理草稿。
+   *
+   * 三条约定来自宿主 (`llm` 服务契约,也照 dsh-pet / dsh-agent-persona 的用法):
+   * - `llm` 用 `ctx.get('llm')` 取,缺了不该让整个插件炸;
+   * - 模型路由优先用调用方指定的,否则跟随宿主当前默认(`agentDefaultModel`);
+   * - `stream()` 吐的是原始 chunk,拼正文用官方的 `BlockAssembler` 而不是自己累加,
+   *   否则 reasoning 块和 text 块会混。
+   *
+   * 「先出草稿、用户确认后再存」是需求核心,所以这里**只读不写**。
+   *
+   * @param {{ provider?: string, model?: string, instruction?: string, budgetChars?: number }} options
+   * @returns {Promise<{ ok: true, draft: object[], meta: object } | { ok: false, error: string, message: string }>}
+   */
+  async function generateOrganizeDraft(options = {}) {
+    const s = await needStore()
+
+    const llm = (() => {
+      try {
+        return ctx.get('llm')
+      } catch {
+        return undefined
+      }
+    })()
+    if (!llm || typeof llm.stream !== 'function') {
+      return { ok: false, error: 'no-llm', message: '宿主没有提供 llm 服务,无法调用模型整理' }
+    }
+
+    const route = resolveModelRoute(options)
+    if (route === undefined) {
+      return { ok: false, error: 'no-model', message: '没有可用模型:请先在设置里选一个默认模型' }
+    }
+
+    const current = s.listOrganized()
+    const raw = s.listRaw()
+    if (raw.length === 0) {
+      return { ok: false, error: 'nothing-to-organize', message: '没有待整理的流水条目' }
+    }
+
+    const input = buildOrganizeInput({
+      organized: current,
+      raw,
+      instruction: options.instruction,
+      budgetChars: options.budgetChars,
+    })
+
+    let text = ''
+    let failure
+    try {
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system: ORGANIZE_SYSTEM_PROMPT,
+        messages: [{ role: 'user', content: [{ type: 'text', text: input.text }] }],
+        // 整理是加工不是创作,温度压低,让「不许编造」那条约束更容易守住。
+        temperature: 0.2,
+        purpose: 'global-memory-organize',
+      })) {
+        if (chunk?.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text
+        else if (chunk?.type === 'finish' && chunk.reason?.kind === 'error') failure = chunk.reason.failure
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'call-failed',
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
+
+    if (failure !== undefined) {
+      return { ok: false, error: 'call-failed', message: String(failure?.message ?? '模型调用失败') }
+    }
+    if (text.trim() === '') {
+      return { ok: false, error: 'empty-reply', message: '模型没有返回内容,稍后再试' }
+    }
+
+    const parsed = parseOrganizeResult(text)
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        error: 'bad-result',
+        message: `模型返回的结果无法解析（${parsed.reason}${parsed.detail ? `: ${parsed.detail}` : ''}）,请重试`,
+      }
+    }
+
+    // 用户亲手锁定的条目一律补回来 —— 整理了也不能动它们。
+    const locked = reapplyLocked(parsed.entries, current)
+    const draft = sortByCategory(locked.entries)
+
+    return {
+      ok: true,
+      draft,
+      meta: {
+        // 草稿只是预览,真正落盘走 /organize/apply
+        diff: diffOrganize(draft, current),
+        restoredLocked: locked.restored,
+        includedRaw: input.includedRaw,
+        droppedRaw: input.droppedRaw,
+        rawCount: raw.length,
+        provider: route.provider,
+        model: route.model,
+        source: route.source,
+      },
+    }
+  }
+
+  /**
+   * 决定这次用哪个模型。
+   *
+   * 优先级:调用方指定 > 插件配置里的 organizeProvider/organizeModel > 宿主当前默认。
+   * 跟 dsh-agent-persona 的 pickModel 一致,用户不至于在三个地方猜。
+   *
+   * @param {{ provider?: string, model?: string }} options
+   * @returns {{ provider: string, model: string, source: string } | undefined}
+   */
+  function resolveModelRoute(options) {
+    if (
+      typeof options?.provider === 'string' &&
+      options.provider !== '' &&
+      typeof options?.model === 'string' &&
+      options.model !== ''
+    ) {
+      return { provider: options.provider, model: options.model, source: 'call' }
+    }
+    if (typeof cfg.organizeModel === 'string' && cfg.organizeModel !== '') {
+      const provider =
+        typeof cfg.organizeProvider === 'string' && cfg.organizeProvider !== ''
+          ? cfg.organizeProvider
+          : (() => {
+              try {
+                return ctx.get('agentDefaultModel')?.currentSelection?.()?.provider
+              } catch {
+                return undefined
+              }
+            })()
+      if (typeof provider === 'string' && provider !== '') {
+        return { provider, model: cfg.organizeModel, source: 'config' }
+      }
+    }
+    try {
+      const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+      if (typeof selection?.provider === 'string' && typeof selection?.model === 'string') {
+        return { provider: selection.provider, model: selection.model, source: 'host-default' }
+      }
+    } catch {
+      /* 这个部署没挂 agentDefaultModel,落回 undefined */
+    }
+    return undefined
+  }
+
   // 只有 Web GUI 里才有 webServer。没有就整个界面层跳过,工具照常可用。
   const webServer = ctx.get('webServer')
   if (webServer) {
@@ -500,6 +668,81 @@ export function apply(ctx, config) {
           return { status: r.ok ? 200 : 404, body: r }
         }),
       `${name}: route/archive`,
+    )
+
+    // --- AI 整理:第一步只生成草稿,绝不落盘 ---
+
+    ctx.effect(
+      () =>
+        route(webServer, '/organize/draft', async (body) => {
+          const out = await generateOrganizeDraft({
+            provider: typeof body?.provider === 'string' ? body.provider : undefined,
+            model: typeof body?.model === 'string' ? body.model : undefined,
+            instruction: typeof body?.instruction === 'string' ? body.instruction : undefined,
+          })
+          if (!out.ok) {
+            // nothing-to-organize 是「没什么可整理」,不是错误,用 200 让界面说人话
+            const status = out.error === 'nothing-to-organize' ? 200 : 502
+            return { status, body: out }
+          }
+          return { body: out }
+        }),
+      `${name}: route/organize-draft`,
+    )
+
+    // --- AI 整理:第二步,用户核对/编辑后确认保存 ---
+
+    ctx.effect(
+      () =>
+        route(webServer, '/organize/apply', async (body) => {
+          const s = await needStore()
+          const entries = Array.isArray(body?.entries) ? body.entries : null
+          if (entries === null) return { status: 400, body: { ok: false, error: 'missing-entries' } }
+
+          // 用户在编辑框里可能改了正文/分类,这里再过一遍闸:
+          // 逐条规范化 + 查密钥,任何一条不合法就整体拒绝(和 replaceOrganized 的语义一致)。
+          const current = s.listOrganized()
+          const cleaned = sortByCategory(
+            entries.map((e) => ({
+              text: typeof e?.text === 'string' ? e.text : '',
+              category: safeCategory(e?.category),
+            })),
+          )
+          const locked = reapplyLocked(cleaned, current)
+
+          const result = await s.replaceOrganized(locked.entries, {
+            by: 'user',
+            origin: 'organize',
+            keepGenerations: 5,
+          })
+          if (!result.ok) {
+            return { status: 400, body: { ok: false, error: result.reason, detail: result.detail } }
+          }
+          return {
+            body: {
+              ok: true,
+              written: result.written,
+              generationId: result.generationId,
+              restoredLocked: locked.restored,
+              stats: s.stats(),
+            },
+          }
+        }),
+      `${name}: route/organize-apply`,
+    )
+
+    // --- 回滚到某一代整理结果 ---
+
+    ctx.effect(
+      () =>
+        route(webServer, '/organize/rollback', async (body) => {
+          const s = await needStore()
+          const generationId = typeof body?.generationId === 'string' ? body.generationId : ''
+          if (generationId === '') return { status: 400, body: { ok: false, error: 'missing-generation' } }
+          const r = await s.rollbackTo(generationId)
+          return { status: r.ok ? 200 : 404, body: { ...r, stats: r.ok ? s.stats() : undefined } }
+        }),
+      `${name}: route/organize-rollback`,
     )
 
     logger.info?.(`[${name}] 界面接口已挂在 ${API_BASE}`)

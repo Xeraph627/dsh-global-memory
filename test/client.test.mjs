@@ -32,13 +32,23 @@ const SOURCE = readFileSync(join(here, '..', 'client.js'), 'utf8')
  * hook 槽数组模拟单个组件实例。
  */
 function makeReact(log) {
-  let slots = []          // 持久槽位:useState 的值 / useRef 的对象
-  let cursor = 0
+  // 每个组件**实例**一份槽位:vnode 的 type + 兄弟序号当 key。
+  // 一整棵树共用一个数组是不行的 —— 父组件和子组件的 cursor 会互相踩,
+  // 表现就是「父组件的 useState 读到了子组件的值」。
+  const instances = new Map()      // key -> { slots, cursor }
+  let stack = []                    // 当前渲染路径,用来算实例 key
   let pendingEffects = []
 
   const asArray = (deps) => (Array.isArray(deps) ? deps : undefined)
   const sameDeps = (a, b) =>
     a !== undefined && b !== undefined && a.length === b.length && a.every((v, i) => Object.is(v, b[i]))
+
+  /** 当前实例的 hook 槽数组。 */
+  const box = () => {
+    const key = stack.join('/')
+    if (!instances.has(key)) instances.set(key, { slots: [], cursor: 0 })
+    return instances.get(key)
+  }
 
   const React = {
     createElement(type, props, ...children) {
@@ -48,52 +58,57 @@ function makeReact(log) {
     Fragment: Symbol.for('react.fragment'),
 
     useState(initial) {
-      const i = cursor++
-      if (!(i in slots) || slots[i].kind !== 'state') {
-        slots[i] = { kind: 'state', value: typeof initial === 'function' ? initial() : initial }
+      const inst = box()
+      const i = inst.cursor++
+      if (!(i in inst.slots) || inst.slots[i].kind !== 'state') {
+        inst.slots[i] = { kind: 'state', value: typeof initial === 'function' ? initial() : initial }
       }
       const set = (next) => {
-        const box = slots[i]
-        box.value = typeof next === 'function' ? next(box.value) : next
-        log.sets.push(box.value)
+        const cell = inst.slots[i]
+        cell.value = typeof next === 'function' ? next(cell.value) : next
+        log.sets.push(cell.value)
       }
-      return [slots[i].value, set]
+      return [inst.slots[i].value, set]
     },
 
     useRef(initial) {
-      const i = cursor++
-      if (!(i in slots) || slots[i].kind !== 'ref') {
-        slots[i] = { kind: 'ref', value: { current: initial } }
+      const inst = box()
+      const i = inst.cursor++
+      if (!(i in inst.slots) || inst.slots[i].kind !== 'ref') {
+        inst.slots[i] = { kind: 'ref', value: { current: initial } }
       }
-      return slots[i].value
+      return inst.slots[i].value
     },
 
     useCallback(fn, deps) {
-      const i = cursor++
+      const inst = box()
+      const i = inst.cursor++
       const key = asArray(deps)
-      const prev = slots[i]
+      const prev = inst.slots[i]
       if (prev !== undefined && prev.kind === 'callback' && sameDeps(prev.deps, key)) return prev.fn
-      slots[i] = { kind: 'callback', fn, deps: key }
+      inst.slots[i] = { kind: 'callback', fn, deps: key }
       return fn
     },
 
     useMemo(fn, deps) {
-      const i = cursor++
+      const inst = box()
+      const i = inst.cursor++
       const key = asArray(deps)
-      const prev = slots[i]
+      const prev = inst.slots[i]
       if (prev !== undefined && prev.kind === 'memo' && sameDeps(prev.deps, key)) return prev.value
       const value = fn()
-      slots[i] = { kind: 'memo', value, deps: key }
+      inst.slots[i] = { kind: 'memo', value, deps: key }
       return value
     },
 
     useEffect(fn, deps) {
-      const i = cursor++
+      const inst = box()
+      const i = inst.cursor++
       const key = asArray(deps)
-      const prev = slots[i]
+      const prev = inst.slots[i]
       const changed = prev === undefined || prev.kind !== 'effect' || !sameDeps(prev.deps, key)
       if (changed) {
-        slots[i] = { kind: 'effect', deps: key }
+        inst.slots[i] = { kind: 'effect', deps: key }
         pendingEffects.push(fn)
       }
     },
@@ -101,9 +116,9 @@ function makeReact(log) {
 
   /** 真跑一遍组件树里的函数组件。 */
   React.render = (vnode) => {
-    cursor = 0
+    stack = []
     pendingEffects = []
-    return expand(vnode)
+    return expand(vnode, 'root')
   }
   React.flushEffects = () => {
     const fns = pendingEffects
@@ -115,14 +130,14 @@ function makeReact(log) {
   }
   /** 换一个组件实例(重置全部 hook 槽)。 */
   React.resetHooks = () => {
-    slots = []
-    cursor = 0
+    instances.clear()
+    stack = []
     pendingEffects = []
   }
 
-  function expand(node) {
+  function expand(node, path) {
     if (node === null || node === undefined || node === false) return null
-    if (Array.isArray(node)) return node.map(expand)
+    if (Array.isArray(node)) return node.map((n, i) => expand(n, `${path}.${i}`))
     if (typeof node !== 'object') return node
     if (typeof node.type === 'function') {
       const Comp = node.type
@@ -130,9 +145,20 @@ function makeReact(log) {
       if (node.children.length) {
         props.children = node.children.length === 1 ? node.children[0] : node.children
       }
-      return expand(Comp(props))
+      // 进入组件:把实例 key 压栈,组件内的 hook 都记在这个实例上
+      const name = Comp.name || 'anon'
+      stack.push(`${path}:${name}`)
+      const inst = box()
+      inst.cursor = 0
+      let out
+      try {
+        out = Comp(props)
+      } finally {
+        stack.pop()
+      }
+      return expand(out, `${path}:${name}`)
     }
-    return { ...node, children: node.children.map(expand).filter(Boolean) }
+    return { ...node, children: node.children.map((c, i) => expand(c, `${path}.${i}`)).filter(Boolean) }
   }
 
   return React
@@ -444,4 +470,114 @@ test('接口返回非 JSON 时给出能定位的错,而不是 undefined', async 
   await new Promise((r) => setTimeout(r, 10))
   const text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('非 JSON'), '要把「拿回的不是 JSON」说出来')
+})
+
+// ---------- AI 整理界面 ----------
+
+/** 找到「AI 整理」区块里的按钮,按文案筛。 */
+const buttonByText = (tree, label) => find(tree, (n) => n.type === 'button' && textOf(n) === label)[0]
+
+test('AI 整理:生成草稿只调 draft 接口,绝不自己调 apply', async () => {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      seen.push(url)
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '主人喜欢大白饭', category: 'user' }],
+          meta: { diff: { added: 1, removed: 0, kept: 0 }, restoredLocked: 0, droppedRaw: 0 },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {} })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const gen = buttonByText(tree, '生成整理草稿')
+  assert.ok(gen, '要有生成按钮')
+  await gen.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 关键:只打了 draft,没有自动打 apply
+  assert.ok(seen.some((u) => u.includes('/organize/draft')), '要调 draft')
+  assert.ok(!seen.some((u) => u.includes('/organize/apply')), '生成草稿时绝不能自动保存')
+
+  // 草稿进入待确认状态,正文可编辑
+  tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea' && n.props.value === '主人喜欢大白饭')[0]
+  assert.ok(area, '草稿正文要出现在可编辑的 textarea 里')
+  assert.ok(buttonByText(tree, '确认并保存'), '要有确认按钮')
+})
+
+test('AI 整理:用户改过的正文按改后的提交', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '模型原话', category: 'fact' }],
+          meta: { diff: { added: 1, removed: 0, kept: 0 }, restoredLocked: 0, droppedRaw: 0 },
+        })
+      }
+      if (url.includes('/organize/apply')) {
+        posts.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, written: 1, generationId: 'gen-1' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {} })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 在 textarea 里改字
+  let tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea' && n.props.value === '模型原话')[0]
+  area.props.onChange({ target: { value: '用户改过的说法' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  // 改完之后确认保存
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '确认并保存').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].entries, [{ text: '用户改过的说法', category: 'fact' }])
+})
+
+test('AI 整理:没有流水时给一句提示而不是报错', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, { ok: false, error: 'nothing-to-organize', message: '没有待整理' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {} })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('没有待整理的流水条目'), '要说人话:' + text)
+  assert.ok(!text.includes('失败'), '这不是错误')
 })

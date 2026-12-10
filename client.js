@@ -104,6 +104,9 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
       '.gm-badge.locked{color:var(--dsw-alias-brand-primary)}',
       '.gm-err{margin:6px 0 0;color:var(--dsw-alias-label-error, #d9534f);font-size:12px}',
       '.gm-sep{height:1px;background:var(--dsw-alias-border-l1);margin:2px 0}',
+      '.gm-org{display:flex;flex-direction:column;gap:8px}',
+      '.gm-orgtitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-hint{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary)}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -183,6 +186,25 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
         'cat.fact': '事实',
         'cat.meme': '梗与名场面',
         'cat.other': '其它',
+
+        'org.title': 'AI 整理',
+        'org.desc': '让模型把待整理条目和现有记忆合并成一份清单。生成后先给你过目,你改完再保存 —— 不会直接覆盖。',
+        'org.generate': '生成整理草稿',
+        'org.generating': '生成中…',
+        'org.reviewCount': '待确认 {n} 条',
+        'org.diff': '新增 {added} · 移除 {removed} · 保留 {kept}',
+        'org.locked': '另有 {n} 条锁定条目已自动保留',
+        'org.dropped': '因过长省略了 {n} 条旧流水',
+        'org.drop': '删掉这条',
+        'org.apply': '确认并保存',
+        'org.applying': '保存中…',
+        'org.cancel': '放弃草稿',
+        'org.done': '已保存 {n} 条,可在上方核对。',
+        'org.doneLocked': '其中 {n} 条是你锁定的,已原样保留。',
+        'org.again': '再整理一次',
+        'org.nothing': '没有待整理的流水条目 —— 模型写入的记忆会先堆在那里。',
+        'org.errDraft': '生成草稿失败:{msg}',
+        'org.errApply': '保存失败:{msg}',
       },
       en: {
         'action.remember': 'Remember',
@@ -223,6 +245,25 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
         'cat.fact': 'Facts',
         'cat.meme': 'Memes',
         'cat.other': 'Other',
+
+        'org.title': 'AI organize',
+        'org.desc': 'Let the model merge pending entries with what is already organized. You review and edit the draft before anything is saved — nothing is overwritten directly.',
+        'org.generate': 'Generate draft',
+        'org.generating': 'Generating…',
+        'org.reviewCount': '{n} to review',
+        'org.diff': '+{added} · −{removed} · {kept} kept',
+        'org.locked': '{n} locked entries kept automatically',
+        'org.dropped': '{n} old pending entries skipped (too long)',
+        'org.drop': 'Remove',
+        'org.apply': 'Save draft',
+        'org.applying': 'Saving…',
+        'org.cancel': 'Discard',
+        'org.done': 'Saved {n} entries — review them above.',
+        'org.doneLocked': ' {n} of them were yours and kept as-is.',
+        'org.again': 'Organize again',
+        'org.nothing': 'Nothing pending — memories the model writes land there first.',
+        'org.errDraft': 'Draft failed: {msg}',
+        'org.errApply': 'Save failed: {msg}',
       },
     }
 
@@ -404,6 +445,187 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
       )
     }
 
+    /**
+     * AI 整理区块:生成草稿 → 用户逐条核对/编辑 → 确认保存。
+     *
+     * 关键约束(需求原话):「模型生成整理结果后,应该先让用户检查,
+     * 确认无误后再保存替换,如有误,用户可编辑整理结果后保存替换。」
+     * 所以这里**绝不**把模型结果直接落盘,`phase` 只有三态:
+     * idle(还没开始) / review(草稿待确认) / done(已保存)。
+     */
+    const OrganizeBlock = ({ t, onApplied }) => {
+      const [phase, setPhase] = React.useState('idle')
+      const [entries, setEntries] = React.useState([])
+      const [meta, setMeta] = React.useState(null)
+      const [err, setErr] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+
+      const generate = async () => {
+        if (busy) return
+        setBusy(true)
+        setErr('')
+        try {
+          const out = await api('/organize/draft', {})
+          if (out && out.ok) {
+            setEntries(Array.isArray(out.draft) ? out.draft : [])
+            setMeta(out.meta || null)
+            setPhase('review')
+          } else {
+            setErr(t('org.errDraft', { msg: (out && out.message) || '' }))
+          }
+        } catch (error) {
+          // `api()` 在 payload.ok === false 时直接抛,错误码在 payload 里。
+          // nothing-to-organize 不是错误,是一句提示:「没什么可整理」。
+          const payload = error && error.payload
+          if (payload && payload.error === 'nothing-to-organize') {
+            setErr(t('org.nothing'))
+          } else {
+            setErr(t('org.errDraft', { msg: (error && error.message) || '' }))
+          }
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const patch = (index, next) => {
+        setEntries((prev) => prev.map((e, i) => (i === index ? { ...e, ...next } : e)))
+      }
+
+      const drop = (index) => {
+        setEntries((prev) => prev.filter((_, i) => i !== index))
+      }
+
+      const apply = async () => {
+        if (busy) return
+        setBusy(true)
+        setErr('')
+        try {
+          const out = await api('/organize/apply', { entries })
+          if (out && out.ok) {
+            setPhase('done')
+            setEntries([])
+            setMeta({ written: out.written, restoredLocked: out.restoredLocked })
+            if (typeof onApplied === 'function') onApplied()
+          } else {
+            setErr(t('org.errApply', { msg: (out && out.message) || '' }))
+          }
+        } catch (error) {
+          setErr(t('org.errApply', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const reset = () => {
+        setPhase('idle')
+        setEntries([])
+        setMeta(null)
+        setErr('')
+      }
+
+      const children = []
+
+      children.push(
+        React.createElement(
+          'div',
+          { className: 'gm-row', key: 'head' },
+          React.createElement('div', { className: 'gm-orgtitle' }, t('org.title')),
+          phase === 'idle'
+            ? React.createElement(
+                'button',
+                { className: 'gm-btn primary', disabled: busy, onClick: generate },
+                busy ? t('org.generating') : t('org.generate'),
+              )
+            : null,
+          phase === 'review'
+            ? React.createElement('span', { className: 'gm-count' }, t('org.reviewCount', { n: entries.length }))
+            : null,
+        ),
+      )
+
+      children.push(React.createElement('div', { className: 'gm-hint', key: 'desc' }, t('org.desc')))
+
+      if (phase === 'review') {
+        if (meta) {
+          const bits = []
+          if (meta.diff) {
+            bits.push(t('org.diff', { added: meta.diff.added, removed: meta.diff.removed, kept: meta.diff.kept }))
+          }
+          if (meta.restoredLocked > 0) bits.push(t('org.locked', { n: meta.restoredLocked }))
+          if (meta.droppedRaw > 0) bits.push(t('org.dropped', { n: meta.droppedRaw }))
+          if (bits.length > 0) {
+            children.push(React.createElement('div', { className: 'gm-hint', key: 'meta' }, bits.join(' · ')))
+          }
+        }
+
+        entries.forEach((entry, index) => {
+          children.push(
+            React.createElement(
+              'div',
+              { className: 'gm-card', key: 'e' + index },
+              React.createElement('textarea', {
+                value: entry.text,
+                onChange: (e) => patch(index, { text: e.target.value }),
+              }),
+              React.createElement(
+                'div',
+                { className: 'gm-row' },
+                React.createElement(
+                  'select',
+                  {
+                    value: entry.category,
+                    onChange: (e) => patch(index, { category: e.target.value }),
+                  },
+                  CATEGORIES.map((c) =>
+                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  ),
+                ),
+                React.createElement(
+                  'button',
+                  { className: 'gm-btn', style: { marginLeft: 'auto' }, onClick: () => drop(index) },
+                  t('org.drop'),
+                ),
+              ),
+            ),
+          )
+        })
+
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-row', key: 'actions' },
+            React.createElement(
+              'button',
+              { className: 'gm-btn primary', disabled: busy || entries.length === 0, onClick: apply },
+              busy ? t('org.applying') : t('org.apply'),
+            ),
+            React.createElement('button', { className: 'gm-btn', disabled: busy, onClick: reset }, t('org.cancel')),
+          ),
+        )
+      }
+
+      if (phase === 'done') {
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-hint', key: 'done' },
+            t('org.done', { n: (meta && meta.written) || 0 }) + (meta && meta.restoredLocked > 0 ? t('org.doneLocked', { n: meta.restoredLocked }) : ''),
+          ),
+        )
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-row', key: 'again' },
+            React.createElement('button', { className: 'gm-btn', onClick: reset }, t('org.again')),
+          ),
+        )
+      }
+
+      if (err) children.push(React.createElement('div', { className: 'gm-err', key: 'err' }, err))
+
+      return React.createElement('div', { className: 'gm-org' }, ...children)
+    }
+
     /** 设置页主体。 */
     const MemoryPanel = ({ t }) => {
       const [tab, setTab] = React.useState('organized')
@@ -522,6 +744,8 @@ window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
             )
           : null,
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement(OrganizeBlock, { t, onApplied: () => load('organized') }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement('div', { className: 'gm-count' }, t('panel.storePath')),
       )

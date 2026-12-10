@@ -28,3 +28,9 @@
         # 允许局域网里的设备读写记忆接口。默认关:记忆库是隐私,
         # 只接受本机回环请求。
         allowLanAccess: false
+        # AI 整理用哪个模型。留空 = 跟随你在会话里选的默认模型。
+        # 一般不用填;想固定用便宜模型整理时再写,例如:
+        #   organizeModel: deepseek-flash
+        organizeModel: ''
+        # 上面那个模型的 provider。同样留空 = 跟随宿主默认。
+        organizeProvider: ''

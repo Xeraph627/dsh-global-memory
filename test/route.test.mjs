@@ -41,10 +41,12 @@ function makeRes() {
 }
 
 /** 造一个够用的假 ctx,返回捕获到的路由表。 */
-async function boot({ allowLanAccess = false, surfaceEvents = [], remember } = {}) {
+async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm, selection } = {}) {
   const routes = new Map()
   const tools = new Map()
   const tables = {}
+  /** 模型被调用的次数与最后一次请求,给「只读不写」的断言用 */
+  const llmCalls = []
 
   const makeKvTable = () => {
     const map = new Map()
@@ -95,6 +97,19 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember } = {
           },
         }
       }
+      if (key === 'llm') {
+        if (llm === undefined) return undefined
+        return {
+          stream(options) {
+            llmCalls.push(options)
+            return llm(options)
+          },
+        }
+      }
+      if (key === 'agentDefaultModel') {
+        if (selection === undefined) return undefined
+        return { currentSelection: () => selection }
+      }
       return undefined
     },
     tools: {
@@ -121,7 +136,7 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember } = {
 
   const mod = await import('../index.js')
   mod.apply(ctx, { allowLanAccess })
-  return { routes, tools }
+  return { routes, tools, llmCalls }
 }
 
 /** 打一次接口。`path` 可以带查询串,查路由表时只看 pathname。 */
@@ -170,7 +185,7 @@ test('/remember 按 messageId 取到正文就存,并以 user 身份锁住', asyn
       },
     },
   ]
-  const { routes } = await boot({ surfaceEvents })
+  const { routes, tools } = await boot({ surfaceEvents })
   const out = await call(routes, '/dsh-global-memory-api/remember', {
     method: 'POST',
     body: { messageId: 'm-target', sessionId: 'session-x' },
@@ -189,7 +204,7 @@ test('/remember 按 messageId 取到正文就存,并以 user 身份锁住', asyn
 })
 
 test('/remember 的 messageId 在会话里找不到时给 404', async () => {
-  const { routes } = await boot({ surfaceEvents: [] })
+  const { routes, tools } = await boot({ surfaceEvents: [] })
   const out = await call(routes, '/dsh-global-memory-api/remember', {
     method: 'POST',
     body: { messageId: 'nope', sessionId: 'session-x' },
@@ -227,4 +242,188 @@ test('非本机请求默认被拒,放开开关后才放行', async () => {
   const allowed = await boot({ allowLanAccess: true })
   const out2 = await call(allowed.routes, '/dsh-global-memory-api/list', { remoteAddress: '192.168.1.9' })
   assert.equal(out2.status, 200)
+})
+
+// ---------- AI 整理 ----------
+
+/** 造一个假模型:按顺序吐出给定的正文,再给一个 stop 收尾。 */
+function fakeModel(text, { finish = 'stop' } = {}) {
+  return async function* () {
+    // 故意切成两段,验证多 chunk 能拼对
+    const half = Math.ceil(text.length / 2)
+    yield { type: 'text-delta', index: 0, text: text.slice(0, half) }
+    yield { type: 'text-delta', index: 0, text: text.slice(half) }
+    yield { type: 'finish', reason: { kind: finish } }
+  }
+}
+
+/**
+ * 往 raw 层种流水条目。
+ *
+ * 必须走 `memory_write` 工具而不是 `/remember`:后者是「记住」按钮的路径,
+ * 直接写 organized 并锁住,落在流水层之外。搞错这一步会让整理测试看起来
+ * 全都失败,而实际错的是夹具。
+ */
+async function seedRaw(tools, texts, turn = 1) {
+  const w = tools.get('memory_write')
+  assert.ok(w, '没有注册 memory_write 工具')
+  for (const text of texts) {
+    const r = await w.execute({ text, category: 'fact' }, { agent: { session: { id: 'seed' } }, turn })
+    assert.equal(r.ok, true, `种流水失败(${text}): ${JSON.stringify(r)}`)
+  }
+}
+
+test('/organize/draft 只生成草稿,绝不改动正式记忆', async () => {
+  const draftJson = '[{"category":"user","text":"主人喜欢大白饭"}]'
+  const { routes, tools, llmCalls } = await boot({
+    llm: fakeModel(draftJson),
+    selection: { provider: 'p', model: 'm' },
+  })
+  await seedRaw(tools, ['主人说他爱吃大白饭', '主人今天吃了两碗饭'])
+
+  const before = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', {
+    method: 'POST',
+    body: {},
+  })
+  assert.equal(out.status, 200)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+  assert.deepEqual(payload.draft, [{ text: '主人喜欢大白饭', category: 'user' }])
+  assert.equal(payload.meta.provider, 'p')
+  assert.equal(payload.meta.source, 'host-default')
+  assert.equal(llmCalls.length, 1)
+
+  // 关键:正式记忆一条都没动
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.deepEqual(after.rows, before.rows, '生成草稿不该写库')
+
+  // 提示词里两组材料都在
+  const sent = llmCalls[0].messages[0].content[0].text
+  assert.match(sent, /【已有】/)
+  assert.match(sent, /【流水】/)
+  assert.match(sent, /爱吃大白饭/)
+})
+
+test('/organize/draft 把用户锁定的条目补进草稿,不让整理吞掉', async () => {
+  const { routes, tools } = await boot({
+    llm: fakeModel('[{"category":"fact","text":"模型整合出来的一条"}]'),
+    selection: { provider: 'p', model: 'm' },
+  })
+  // 用户亲手锁一条(remember 走 organized + locked)
+  await call(routes, '/dsh-global-memory-api/remember', { method: 'POST', body: { text: '用户亲手锁定的规矩' } })
+  await seedRaw(tools, ['一条流水'])
+
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })).text,
+  )
+  assert.equal(out.ok, true)
+  assert.ok(
+    out.draft.some((e) => e.text === '用户亲手锁定的规矩'),
+    '锁定条目必须被补回草稿',
+  )
+  assert.equal(out.meta.restoredLocked, 1)
+})
+
+test('/organize/draft 在模型胡扯时整体报错,不返回半份草稿', async () => {
+  const { routes, tools } = await boot({
+    llm: fakeModel('抱歉,我无法完成这个任务。'),
+    selection: { provider: 'p', model: 'm' },
+  })
+  await seedRaw(tools, ['一条流水'])
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })
+  assert.equal(out.status, 502)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.error, 'bad-result')
+})
+
+test('/organize/draft 没有流水时给 nothing-to-organize 而不是报错', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })
+  assert.equal(out.status, 200)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.error, 'nothing-to-organize')
+})
+
+test('/organize/draft 宿主没 llm 时给 no-llm', async () => {
+  const { routes, tools } = await boot({ selection: { provider: 'p', model: 'm' } })
+  await seedRaw(tools, ['一条流水'])
+  const payload = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })).text,
+  )
+  assert.equal(payload.error, 'no-llm')
+})
+
+test('/organize/apply 只在显式调用时整表替换,并保留锁定条目', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  await call(routes, '/dsh-global-memory-api/remember', { method: 'POST', body: { text: '锁定的那条' } })
+  await seedRaw(tools, ['流水一'])
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '整理后的甲', category: 'fact' }, { text: '整理后的乙', category: 'rule' }] },
+  })
+  assert.equal(out.status, 200)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+  assert.equal(payload.written, 3, '两条草稿 + 一条被补回的锁定条目')
+  assert.ok(payload.generationId, '要留下可回滚的代号')
+
+  const rows = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  const texts = rows.map((r) => r.text).sort()
+  assert.deepEqual(texts, ['整理后的甲', '整理后的乙', '锁定的那条'].sort())
+})
+
+test('/organize/apply 缺 entries 时拒绝', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', { method: 'POST', body: {} })
+  assert.equal(out.status, 400)
+  assert.equal(JSON.parse(out.text).error, 'missing-entries')
+})
+
+test('/organize/apply 条目含密钥时整体拒绝,不写半份', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  await seedRaw(tools, ['流水一'])
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '正常的' }, { text: 'key: sk-abcdefghijklmnopqrstuvwxyz012345' }] },
+  })
+  assert.equal(out.status, 400)
+  const rows = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  assert.equal(rows.length, 0, '拒绝时一条都不该写进去')
+})
+
+test('/organize/rollback 能把整表退回上一代', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  await call(routes, '/dsh-global-memory-api/remember', { method: 'POST', body: { text: '原来的那条' } })
+
+  const applied = JSON.parse(
+    (
+      await call(routes, '/dsh-global-memory-api/organize/apply', {
+        method: 'POST',
+        body: { entries: [{ text: '换掉的一条', category: 'fact' }] },
+      })
+    ).text,
+  )
+  assert.equal(applied.ok, true)
+
+  const undone = await call(routes, '/dsh-global-memory-api/organize/rollback', {
+    method: 'POST',
+    body: { generationId: applied.generationId },
+  })
+  assert.equal(undone.status, 200)
+  const rows = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  assert.ok(rows.some((r) => r.text === '原来的那条'), '回滚后原来那条要回来')
+})
+
+test('/organize/rollback 代号不存在时给 404', async () => {
+  const { routes, tools } = await boot({ llm: fakeModel('[]'), selection: { provider: 'p', model: 'm' } })
+  const out = await call(routes, '/dsh-global-memory-api/organize/rollback', {
+    method: 'POST',
+    body: { generationId: 'gen-nope' },
+  })
+  assert.equal(out.status, 404)
 })
