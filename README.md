@@ -1,4 +1,4 @@
-# 全局记忆 (dsh-global-memory)
+# 全局记忆 (@xeraph627/dsh-global-memory)
 
 给 DeepSeek Harness 加一套长期记忆：**跨会话、跨 profile 共用一份**，模型能写能查，你能看能改。
 
@@ -87,7 +87,7 @@
 ## 安装
 
 ```
-dsh plugin --profile <name> add dsh-global-memory
+dsh plugin --profile <name> add @xeraph627/dsh-global-memory
 ```
 
 或者从本地目录：
@@ -95,6 +95,9 @@ dsh plugin --profile <name> add dsh-global-memory
 ```
 dsh plugin --profile <name> add /path/to/dsh-global-memory
 ```
+
+> 包名带 scope 是有意为之。裸包名 `dsh-global-memory` 在 npm 上已经被别人占了
+> （一个同名记忆插件），等做完才发现就没法发了。这里趁早占住 `@xeraph627/`。
 
 装完在插件管理里启用，然后刷新页面。
 

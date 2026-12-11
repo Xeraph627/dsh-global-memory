@@ -9,7 +9,7 @@
  * 3. **不中途改系统提示前缀。** 首轮注入按 session 冻结,中途有新增走
  *    `agent/pre-step` 补一条提示(落盘成 context 行,不是用户气泡)。
  *
- * @module dsh-global-memory
+ * @module @xeraph627/dsh-global-memory
  */
 
 import z from '@deepseek-ai/schemastery'

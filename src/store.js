@@ -10,7 +10,7 @@
  *   注入系统提示的内容**只来自 organized**,raw 只用来给整理当素材,
  *   这样用户始终能掌控「模型到底被告知了什么」。
  *
- * @module dsh-global-memory/src/store
+ * @module @xeraph627/dsh-global-memory/src/store
  */
 
 import {

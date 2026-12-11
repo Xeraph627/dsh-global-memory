@@ -17,7 +17,7 @@
  * 缓解手段:raw 只追加(唯一 id)、organized 只在用户明确保存时整表替换、
  * 以及设置页显示真实存储路径让用户知道自己在一个库上。
  *
- * @module dsh-global-memory/src/domain
+ * @module @xeraph627/dsh-global-memory/src/domain
  */
 
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'

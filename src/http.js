@@ -8,7 +8,7 @@
  * 安全底线:只接受本机回环请求,除非用户在设置里显式放开。
  * 记忆库是用户隐私,不该被局域网里的邻居读写。
  *
- * @module dsh-global-memory/http
+ * @module @xeraph627/dsh-global-memory/http
  */
 
 import { CATEGORIES, condenseForMemory, extractTextFromBlocks } from './pure.js'

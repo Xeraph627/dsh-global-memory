@@ -189,7 +189,7 @@ function textOf(node) {
 function makeDocument(log) {
   const styles = []
   return {
-    currentScript: { src: 'http://127.0.0.1:8080/plugins/dsh-global-memory/client.js?rev=abc' },
+    currentScript: { src: 'http://127.0.0.1:8080/plugins/@xeraph627/dsh-global-memory/client.js?rev=abc' },
     baseURI: 'http://127.0.0.1:8080/',
     head: {
       appendChild(el) {
@@ -261,7 +261,7 @@ function loadBundle({ fetchImpl, confirmImpl } = {}) {
   const context = vm.createContext(sandbox)
   new vm.Script(SOURCE, { filename: 'client.js' }).runInContext(context)
   assert.ok(loaded, 'bundle 必须调用 window.__ModuleLoader__.load')
-  assert.equal(loaded.id, 'dsh-global-memory', 'load 的 id 必须是包名')
+  assert.equal(loaded.id, '@xeraph627/dsh-global-memory', 'load 的 id 必须等于包名(含 scope)')
 
   const mod = loaded.factory((name) => {
     if (name === 'react') return React

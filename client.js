@@ -14,14 +14,15 @@
  *   - 注册 id 必须等于 load 的 entry id,否则 ModuleLoader 报
  *     “loaded without registering <name>”。
  */
-window.__ModuleLoader__.load({ id: 'dsh-global-memory', factory: (() => {
+window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() => {
   /**
-   * 子路径部署前缀(issue #64):DSH 挂在反代子路径(如 fnOS 的 /app/<id>/)下时,
+   * 子路径部署前缀(issue #64):DSH 挂在反代子路径(如 fnOS 的 app/<id>/)下时,
    * 插件自己的 HTTP 路由也必须带同一前缀;否则请求落到反代的 SPA 兜底上,
    * 拿回 index.html,前端 r.json() 直接炸在 "Unexpected token '<'"。
    *
    * 前缀从加载本 bundle 的 <script src> 反推:模块地址形如
-   * `<前缀>/plugins/dsh-global-memory/client.js?rev=...`,根路径部署时前缀是空串。
+   * `<前缀>/plugins/@xeraph627/dsh-global-memory/client.js?rev=...`(带 scope 的
+   * 包名在 URL 里占两段),根路径部署时前缀是空串。
    * 只在脚本执行时算一次 —— 工厂函数是延迟执行的,那时 script 元素已经被 loader 摘掉了。
    */
   const detectAppBase = (doc, href) => {

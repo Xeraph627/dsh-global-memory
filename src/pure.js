@@ -4,7 +4,7 @@
  * 这里放的是「一条记忆写进去之前要过哪些闸」和「条目怎么规范化」——
  * 插件主体(apply)只负责把 DSH 的事件接到这些函数上,判断逻辑全在这。
  *
- * @module dsh-global-memory/src/pure
+ * @module @xeraph627/dsh-global-memory/src/pure
  */
 
 /** 记忆条目正文的硬上限(字符)。超过就拒写,让模型自己压缩。 */

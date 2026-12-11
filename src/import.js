@@ -11,7 +11,7 @@
  *
  * 所有路径都不抛错,解不出东西就返回空数组 + 原因,由调用方报给用户。
  *
- * @module dsh-global-memory/src/import
+ * @module @xeraph627/dsh-global-memory/src/import
  */
 
 import { MAX_TEXT_CHARS, normalizeCategory } from './pure.js'

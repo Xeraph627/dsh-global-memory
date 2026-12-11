@@ -9,7 +9,7 @@
  * 真正的模型调用在 index.js 里,因为那需要宿主服务。这样拆开的好处是:
  * 解析和差异这些最容易出错的逻辑可以脱网单测。
  *
- * @module dsh-global-memory/src/organize
+ * @module @xeraph627/dsh-global-memory/src/organize
  */
 
 import { CATEGORIES, normalizeCategory, normalizeText, scanSecrets, MAX_TEXT_CHARS } from './pure.js'
