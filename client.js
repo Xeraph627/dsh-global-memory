@@ -109,8 +109,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-org{display:flex;flex-direction:column;gap:8px}',
       '.gm-orgtitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-hint{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary)}',
-      '.gm-searchrow{gap:6px}',
-      '.gm-search{flex:1 1 160px;min-width:0;font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-searchrow{gap:6px;flex-wrap:nowrap}',
+      '.gm-search{flex:1 1 auto;min-width:0;font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-viewtoggle{display:flex;gap:4px;flex:none}',
       '.gm-group{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;overflow:hidden}',
       '.gm-grouphead{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;font:inherit;font-size:12px;padding:7px 10px;border:none;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);cursor:pointer;text-align:left}',
       '.gm-grouphead:hover{background:var(--dsw-alias-bg-layer-2)}',
@@ -118,10 +119,14 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-caret{width:12px;flex:none;color:var(--dsw-alias-label-secondary)}',
       '.gm-grouptitle{flex:none}',
       '.gm-groupbody{display:flex;flex-direction:column;gap:8px;padding:8px}',
-      '.gm-page{display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;padding:18px 22px 0}',
-      '.gm-pagehead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding-bottom:12px;flex:none}',
+      // 主面板页:单层滚动。内边距留够,内容居中限宽 —— 记忆正文是长句,
+      // 一行拉满整屏反而难读。
+      '.gm-page{height:100%;min-height:0;overflow-y:auto;box-sizing:border-box;padding:20px 28px 32px}',
+      '.gm-pagehead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding-bottom:4px;max-width:1080px;margin:0 auto;width:100%;box-sizing:border-box}',
       '.gm-pagetitle{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary)}',
-      '.gm-pagescroll{flex:1;min-height:0;overflow-y:auto;padding-bottom:22px}',
+      '.gm-page .gm-panel{max-width:1080px;margin:0 auto;box-sizing:border-box}',
+      // 面板页里空间够,搜索框可以放宽;设置页那种窄容器才需要挤
+      '.gm-page .gm-search{flex:1 1 320px}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -1089,10 +1094,14 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * 侧边栏「Agent 记忆」的主面板页。
      *
      * 和设置页里那块用的是同一个 `MemoryPanel`,区别只在外层容器:
-     * - 这里占满中间整列,记忆多的时候比悬浮设置弹窗舒服得多;
-     * - 容器带自己的滚动区,不让整页跟着记忆条数一起拉长。
+     * 这里占满中间整列,记忆多的时候比悬浮设置弹窗舒服得多。
      *
-     * 外层那两个 data-* 属性是给皮肤和调试用的语义锚点,不影响功能。
+     * 容器是**单层自己滚动**的(`overflow-y:auto` 直接挂在这个 div 上)。
+     * 别改成「外层 height:100% + 内层 flex:1 滚动区」:主面板的父容器是
+     * `flex:1;min-height:0` 的 flex 盒,百分比高度在里面算不出确定值,
+     * 内层滚动区会塌成 0 高度,于是整页既滚不动又显示不全。
+     *
+     * 标题只在这儿出现一次 —— `MemoryPanel` 自己那行是说明文字,不是标题。
      *
      * @param {{ t: Function }} props 文案
      * @returns {object} 面板页
@@ -1105,13 +1114,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           'div',
           { className: 'gm-pagehead' },
           React.createElement('span', { className: 'gm-pagetitle' }, t('panel.title')),
-          React.createElement('span', { className: 'gm-count' }, t('panel.subtitle')),
         ),
-        React.createElement(
-          'div',
-          { className: 'gm-pagescroll' },
-          React.createElement(MemoryPanel, { t }),
-        ),
+        React.createElement(MemoryPanel, { t }),
       )
 
     /**
@@ -1316,23 +1320,26 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               )
             : null,
           React.createElement(
-            'button',
-            {
-              className: 'gm-btn' + (view === 'compact' ? ' primary' : ''),
-              style: { marginLeft: 'auto' },
-              title: t('view.compactTitle'),
-              onClick: () => setView('compact'),
-            },
-            t('view.compact'),
-          ),
-          React.createElement(
-            'button',
-            {
-              className: 'gm-btn' + (view === 'full' ? ' primary' : ''),
-              title: t('view.fullTitle'),
-              onClick: () => setView('full'),
-            },
-            t('view.full'),
+            'div',
+            { className: 'gm-viewtoggle' },
+            React.createElement(
+              'button',
+              {
+                className: 'gm-btn' + (view === 'compact' ? ' primary' : ''),
+                title: t('view.compactTitle'),
+                onClick: () => setView('compact'),
+              },
+              t('view.compact'),
+            ),
+            React.createElement(
+              'button',
+              {
+                className: 'gm-btn' + (view === 'full' ? ' primary' : ''),
+                title: t('view.fullTitle'),
+                onClick: () => setView('full'),
+              },
+              t('view.full'),
+            ),
           ),
         ),
         searching && !loading

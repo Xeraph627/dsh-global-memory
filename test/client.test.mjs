@@ -578,7 +578,7 @@ test('紧凑视图:同分类折叠成一组,点开才出条目;展开视图全�
   assert.ok(text.includes('主人爱吃大白饭') && text.includes('项目路径在 D 盘'), '展开视图要平铺所有条目')
 })
 
-test('侧边栏主面板:同一个面板挂到 main 槽,带自己的滚动区', async () => {
+test('侧边栏主面板:同一个面板挂到 main 槽,单层自己滚动', async () => {
   const { mod, log, React } = loadBundle({
     fetchImpl: async () =>
       jsonResponse(200, {
@@ -601,13 +601,20 @@ test('侧边栏主面板:同一个面板挂到 main 槽,带自己的滚动区', 
   assert.equal(rerendered.props.className.includes('gm-page'), true, '要挂面板页容器')
   assert.equal(rerendered.props['data-dsh-global-memory-view'], '', '要带语义锚点给皮肤用')
 
-  // 标题 + 独立滚动区
-  const text = textOf(rerendered)
-  assert.ok(text.includes('Agent 记忆'), '面板页要有标题')
-  assert.ok(
-    find(rerendered, (n) => n.props && typeof n.props.className === 'string' && n.props.className.includes('gm-pagescroll')).length > 0,
-    '要自带滚动区,别让整页跟着记忆条数拉长',
+  // 滚动必须挂在这个外层自己身上。曾经写成「外层 height:100% + 内层
+  // flex:1 滚动区」,而主面板父容器是 flex:1;min-height:0 的 flex 盒,
+  // 百分比高度算不出确定值,内层塌成 0 高 —— 整页既滚不动又显示不全。
+  const kids = find(rerendered, (n) => n.props && typeof n.props.className === 'string')
+  assert.equal(
+    kids.some((n) => n.props.className.includes('gm-pagescroll')),
+    false,
+    '不要再套一层内层滚动区',
   )
+
+  // 标题只出现一次:面板页头 + MemoryPanel 自己的说明行,不能重复标题
+  const text = textOf(rerendered)
+  const titleHits = text.split('Agent 记忆').length - 1
+  assert.equal(titleHits, 1, '标题只该出现一次,别在页面头里重复')
 
   // 侧边栏图标只画 glyph,不抢按钮和标签的活
   const icon = log.registered.find((r) => r.opts.name === 'sidebar.panellist')
