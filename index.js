@@ -45,8 +45,11 @@ export const name = 'global-memory'
  * 依赖的服务。`storageDomain` 缺了插件不激活(不抛错),
  * 这样在没装存储栈的 profile 里也不会炸。
  *
- * `webServer` / `sessionQuery` **故意不放进 inject**:它们只在 Web GUI 里存在,
- * 缺了也不该让整套记忆工具失效。实现里用 `ctx.get()` 取,取不到就跳过界面相关部分。
+ * `webServer` / `sessionQuery` **不放进这里**:这里写的服务是**必需**的,
+ * 放进来会让纯终端/QQ 环境下整个插件不激活,记忆工具也跟着没了。
+ * 界面层改用 `ctx.inject(['webServer'], cb)` 起子插件 —— 等到它可用才挂路由,
+ * 没有它就不挂。`sessionQuery` 同理,用 `ctx.get()` 取,取不到只是「记住」按钮
+ * 拿不到正文。
  */
 export const inject = ['tools', 'storageDomain']
 
@@ -627,9 +630,19 @@ export function apply(ctx, config) {
     return undefined
   }
 
-  // 只有 Web GUI 里才有 webServer。没有就整个界面层跳过,工具照常可用。
-  const webServer = ctx.get('webServer')
-  if (webServer) {
+  // 界面层只在 Web GUI 里有意义。**不能**写成 `ctx.get('webServer')` 然后 if 一下 ——
+  // 插件加载顺序不保证 webServer 先就绪,开机时可能还取不到,结果整个界面层
+  // 被静默跳过,用户看到的就是接口 404(禁用再启用才能好,因为那时它已经在了)。
+  //
+  // 正确做法是用 `ctx.inject(['webServer'], cb)` 起一个子插件:宿主会等到
+  // webServer 可用才调它。没有 webServer 的环境(纯终端/QQ)里这个子插件
+  // 永远不启动,也不报错,记忆工具照常可用。
+  ctx.inject(['webServer'], (ctx) => {
+    const webServer = ctx.webServer
+    if (!webServer) {
+      logger.info?.(`[${name}] 没有 webServer(不是 Web GUI),界面接口跳过`)
+      return
+    }
     ctx.effect(
       () =>
         route(webServer, '/remember', async (body) => {
@@ -844,9 +857,7 @@ export function apply(ctx, config) {
     )
 
     logger.info?.(`[${name}] 界面接口已挂在 ${API_BASE}`)
-  } else {
-    logger.info?.(`[${name}] 没有 webServer(不是 Web GUI),界面接口跳过`)
-  }
+  })
 
   // ---------- 系统提示注入(首轮,按 session 冻结) ----------
 

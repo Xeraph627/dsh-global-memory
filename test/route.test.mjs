@@ -41,7 +41,7 @@ function makeRes() {
 }
 
 /** 造一个够用的假 ctx,返回捕获到的路由表。 */
-async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm, selection } = {}) {
+async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm, selection, noWebServer = false } = {}) {
   const routes = new Map()
   const tools = new Map()
   const tables = {}
@@ -81,8 +81,13 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm,
 
   const ctx = {
     logger: { info() {}, warn() {}, error() {}, debug() {} },
+    /** 子插件里用 `ctx.webServer` 取;和真宿主一致,它是个属性不是方法。 */
+    get webServer() {
+      return this.get('webServer')
+    },
     get(key) {
       if (key === 'webServer') {
+        if (noWebServer) return undefined
         return {
           register({ path, handler }) {
             routes.set(path, handler)
@@ -124,6 +129,15 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm,
     effect(fn) {
       fn()
       return () => {}
+    },
+    /**
+     * 真宿主里 `ctx.inject(deps, cb)` 会等到依赖可用才调 cb。
+     * 这里假 ctx 的 `get` 已经能立刻给出 webServer,所以直接同步调 ——
+     * 效果等价于「webServer 已就绪」这个正常场景。
+     */
+    inject(deps, cb) {
+      cb(ctx)
+      return { dispose() {} }
     },
     get storageDomain() {
       return {
@@ -426,4 +440,35 @@ test('/organize/rollback 代号不存在时给 404', async () => {
     body: { generationId: 'gen-nope' },
   })
   assert.equal(out.status, 404)
+})
+
+// ---------- 加载顺序回归 ----------
+
+test('没有 webServer 时插件照常活着,三个工具都在,只是没挂路由', async () => {
+  // 回归用例。曾经写成 `const webServer = ctx.get('webServer')` 然后 if 一下,
+  // 开机时 webServer 还没就绪 → 整个界面层被静默跳过 → 用户看到接口 404,
+  // 得禁用再启用才好。现在改成 ctx.inject(['webServer'], cb) 子插件,
+  // 没有它就只是不挂路由,工具不受影响。
+  const { routes, tools } = await boot({ noWebServer: true })
+  assert.equal(routes.size, 0, '没有 webServer 就不该有路由')
+  for (const t of ['memory_write', 'memory_search', 'memory_archive']) {
+    assert.ok(tools.has(t), `工具 ${t} 必须还在`)
+  }
+})
+
+test('有 webServer 时全部界面路由都挂上', async () => {
+  const { routes } = await boot()
+  for (const suffix of [
+    '/remember',
+    '/list',
+    '/update',
+    '/archive',
+    '/organize/draft',
+    '/organize/apply',
+    '/organize/rollback',
+    '/import/preview',
+    '/import/apply',
+  ]) {
+    assert.ok(routes.has('/dsh-global-memory-api' + suffix), `缺路由 ${suffix}`)
+  }
 })

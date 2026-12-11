@@ -40,6 +40,8 @@ function makeCtx() {
   }
   const tables = { raw: makeKvTable(), organized: makeKvTable(), archive: makeKvTable() }
   const globalState = { lastOrganizedAt: 0, organizationGenerations: [] }
+  /** 记录 ctx.inject 的声明,用来断言界面层是「等依赖」而不是「开机时 if 一下」 */
+  const injected = []
 
   const ctx = {
     logger: { info() {}, warn() {}, error() {}, debug() {} },
@@ -62,6 +64,16 @@ function makeCtx() {
       effects.push({ fn, label })
       return () => {}
     },
+    /**
+     * 真宿主里 `ctx.inject(deps, cb)` 只在依赖可用时才调 cb。
+     * 这个假 ctx 的 `get` 一律 undefined(没有 webServer),所以这里
+     * **故意不执行回调** —— 正好模拟「纯终端/QQ 环境」,用来证明
+     * 界面层缺失时工具照常注册。
+     */
+    inject(deps, cb) {
+      injected.push({ deps, cb })
+      return { dispose() {} }
+    },
     storageDomain: {
       async open(spec) {
         domains.push(spec)
@@ -77,7 +89,7 @@ function makeCtx() {
       },
     },
   }
-  return { ctx, tools, listeners, effects, tables, domains, history }
+  return { ctx, tools, listeners, effects, tables, domains, history, injected }
 }
 
 /** 取某个事件的监听器。 */
@@ -308,9 +320,22 @@ test('hintEnabled 关闭时 pre-step 不插消息', async () => {
 
 test('插件导出形状符合宿主约定(name/inject/apply/Config)', () => {
   assert.equal(plugin.name, 'global-memory')
+  // webServer 不能进 inject —— 这里的服务是必需的,放进来会让纯终端/QQ
+  // 环境下整个插件不激活,记忆工具跟着一起没了。
   assert.deepEqual(plugin.inject, ['tools', 'storageDomain'])
   assert.equal(typeof plugin.apply, 'function')
   assert.equal(typeof plugin.Config, 'function', 'schemastery 的 Config 是函数')
+})
+
+test('界面层用 ctx.inject 等 webServer,而不是开机时 get 一下', () => {
+  // 回归用例:曾经写成 `const webServer = ctx.get('webServer'); if (webServer) {...}`,
+  // 开机时 webServer 还没就绪 → 界面层被静默跳过 → 接口 404,
+  // 得禁用再启用才好。现在必须声明成子插件,由宿主等到依赖可用再调。
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  assert.equal(h.injected.length, 1, '应当声明一个等 webServer 的子插件')
+  assert.deepEqual(h.injected[0].deps, ['webServer'])
+  assert.equal(typeof h.injected[0].cb, 'function')
 })
 
 test('Config 默认值:autoMemory 关、hint 关', () => {
