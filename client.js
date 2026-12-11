@@ -109,6 +109,19 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-org{display:flex;flex-direction:column;gap:8px}',
       '.gm-orgtitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-hint{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary)}',
+      '.gm-searchrow{gap:6px}',
+      '.gm-search{flex:1 1 160px;min-width:0;font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-group{border:1px solid var(--dsw-alias-border-l1);border-radius:8px;overflow:hidden}',
+      '.gm-grouphead{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;font:inherit;font-size:12px;padding:7px 10px;border:none;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);cursor:pointer;text-align:left}',
+      '.gm-grouphead:hover{background:var(--dsw-alias-bg-layer-2)}',
+      '.gm-grouphead.on{background:var(--dsw-alias-bg-layer-2);font-weight:600}',
+      '.gm-caret{width:12px;flex:none;color:var(--dsw-alias-label-secondary)}',
+      '.gm-grouptitle{flex:none}',
+      '.gm-groupbody{display:flex;flex-direction:column;gap:8px;padding:8px}',
+      '.gm-page{display:flex;flex-direction:column;height:100%;min-height:0;box-sizing:border-box;padding:18px 22px 0}',
+      '.gm-pagehead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;padding-bottom:12px;flex:none}',
+      '.gm-pagetitle{font-size:15px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-pagescroll{flex:1;min-height:0;overflow-y:auto;padding-bottom:22px}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -244,6 +257,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'imp.readFailed': '读取失败:{msg}',
         'imp.format.json': 'JSON',
         'imp.format.text': '纯文本',
+
+        'view.compact': '紧凑',
+        'view.full': '展开',
+        'view.compactTitle': '紧凑视图:同分类折叠,点分类展开',
+        'view.fullTitle': '展开视图:所有条目平铺',
+        'search.placeholder': '搜记忆正文…',
+        'search.clear': '清除',
+        'search.hits': '命中 {n} 条',
+        'search.none': '没有匹配的记忆。',
+        'group.count': '{n} 条',
+        'group.lockedCount': '{n} 条锁定',
+        'panel.empty.filtered': '这一层还没有条目。',
       },
       en: {
         'action.remember': 'Remember',
@@ -340,6 +365,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'imp.readFailed': 'Read failed: {msg}',
         'imp.format.json': 'JSON',
         'imp.format.text': 'plain text',
+
+        'view.compact': 'Compact',
+        'view.full': 'Full',
+        'view.compactTitle': 'Compact view: grouped by category, click a group to expand',
+        'view.fullTitle': 'Full view: every entry listed',
+        'search.placeholder': 'Search memory text…',
+        'search.clear': 'Clear',
+        'search.hits': '{n} matches',
+        'search.none': 'No matching memories.',
+        'group.count': '{n}',
+        'group.lockedCount': '{n} locked',
+        'panel.empty.filtered': 'No entries in this layer yet.',
       },
     }
 
@@ -1002,6 +1039,111 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       return React.createElement('div', { className: 'gm-org' }, ...children)
     }
 
+    /**
+     * 侧边栏入口的 id。同时是 `main` 槽的 key —— 宿主点侧边栏时用它调
+     * `layout.selectPanel(id)`,再按同一个 key 从 `main` 槽取主面板。
+     *
+     * 用带前缀的字符串而不是裸包名:侧边栏是个共享命名空间,别人的插件
+     * 也可能想叫 "memory"。
+     */
+    const MEMORY_PANEL_ID = 'global-memory'
+
+    /**
+     * 在侧边栏「全局面板」里的排序。宿主自带的是 Plugins(0)和 Schedule(10),
+     * task-board 用 20,我们排在它后面,免得挤到官方入口前面。
+     */
+    const MEMORY_PANEL_ORDER = 30
+
+    /**
+     * 侧边栏那一行的图标。**只画图形** —— 按钮、标签、tooltip、高亮和折叠态
+     * 全部由外壳拥有,我们插手的部分只有这个 glyph。
+     *
+     * @param {{ size?: number, active?: boolean }} props 外壳给的尺寸与选中态
+     * @returns {object} 图标
+     */
+    const MemoryPanelIcon = ({ size, active }) => {
+      const edge = Number(size) || 16
+      return React.createElement(
+        'svg',
+        {
+          viewBox: '0 0 16 16',
+          width: edge,
+          height: edge,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: active ? 1.6 : 1.3,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          // 皮肤(skins)靠这个属性认领自家那一行,外壳本身不打标记
+          'data-dsh-panel-entry': MEMORY_PANEL_ID,
+        },
+        // 一本书/档案的轮廓:一条书脊 + 三道记忆行
+        React.createElement('path', { d: 'M3.5 2.5h7a2 2 0 0 1 2 2v9h-7a2 2 0 0 1-2-2z' }),
+        React.createElement('path', { d: 'M3.5 2.5v11' }),
+        React.createElement('path', { d: 'M6 5.5h4M6 8h4M6 10.5h2.5' }),
+      )
+    }
+
+    /**
+     * 侧边栏「Agent 记忆」的主面板页。
+     *
+     * 和设置页里那块用的是同一个 `MemoryPanel`,区别只在外层容器:
+     * - 这里占满中间整列,记忆多的时候比悬浮设置弹窗舒服得多;
+     * - 容器带自己的滚动区,不让整页跟着记忆条数一起拉长。
+     *
+     * 外层那两个 data-* 属性是给皮肤和调试用的语义锚点,不影响功能。
+     *
+     * @param {{ t: Function }} props 文案
+     * @returns {object} 面板页
+     */
+    const MemoryPage = ({ t }) =>
+      React.createElement(
+        'div',
+        { className: 'gm-page', 'data-dsh-global-memory-view': '', 'data-dsh-plugin': 'global-memory' },
+        React.createElement(
+          'div',
+          { className: 'gm-pagehead' },
+          React.createElement('span', { className: 'gm-pagetitle' }, t('panel.title')),
+          React.createElement('span', { className: 'gm-count' }, t('panel.subtitle')),
+        ),
+        React.createElement(
+          'div',
+          { className: 'gm-pagescroll' },
+          React.createElement(MemoryPanel, { t }),
+        ),
+      )
+
+    /**
+     * 按分类分桶,给紧凑视图用。
+     *
+     * 顺序跟 CATEGORIES 一致(而不是按条数排),这样分类的位置是稳定的 ——
+     * 用户记住「规则在第 3 组」之后不会因为条数变化就找不到。
+     * 空分类不出现,免得一堆空壳占地方。
+     *
+     * @param {Array<object>} rows 条目
+     * @returns {Array<{ category: string, rows: Array<object>, locked: number }>} 分组
+     */
+    const groupByCategory = (rows) => {
+      const buckets = new Map()
+      for (const row of rows) {
+        const key = CATEGORIES.includes(row.category) ? row.category : 'other'
+        if (!buckets.has(key)) buckets.set(key, [])
+        buckets.get(key).push(row)
+      }
+      const out = []
+      for (const category of CATEGORIES) {
+        const bucket = buckets.get(category)
+        if (bucket === undefined || bucket.length === 0) continue
+        out.push({
+          category,
+          rows: bucket,
+          locked: bucket.filter((r) => r.locked === true).length,
+        })
+      }
+      return out
+    }
+
     /** 设置页主体。 */
     const MemoryPanel = ({ t }) => {
       const [tab, setTab] = React.useState('organized')
@@ -1010,6 +1152,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [err, setErr] = React.useState('')
       const [draft, setDraft] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      // 记忆条数一多,平铺就滚不完,所以默认紧凑(按分类折叠)
+      const [view, setView] = React.useState('compact')
+      const [query, setQuery] = React.useState('')
+      // 哪些分类是展开的。默认全收起 —— 紧凑视图的意义就是先看到全貌。
+      const [expanded, setExpanded] = React.useState({})
 
       // 版本号:每次刷新递增,用来丢弃乱序返回的旧结果
       const seq = React.useRef(0)
@@ -1061,6 +1208,70 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             ? t('panel.empty.archive')
             : t('panel.empty.organized')
 
+      // ---- 搜索与分组 ----
+      // 搜索是纯客户端的:条目本来就已经全拉下来了,再去后端查一遍没有意义,
+      // 而且会让「边打字边筛」变成一串请求。子串匹配,大小写不敏感,空格分词全命中。
+      const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+      const filtered =
+        terms.length === 0
+          ? rows
+          : rows.filter((row) => {
+              const hay = String(row.text || '').toLowerCase()
+              return terms.every((term) => hay.includes(term))
+            })
+
+      // 紧凑视图按分类分桶。搜索时一律平铺 —— 搜索的目的就是快速定位,
+      // 再套一层折叠反而要多点一下。
+      const searching = terms.length > 0
+      const grouped = searching || view === 'full' ? null : groupByCategory(filtered)
+
+      /** 渲染一条条目。 */
+      const cardOf = (row) =>
+        React.createElement(MemoryCard, {
+          key: row.id,
+          row,
+          t,
+          readOnly: tab === 'archive',
+          onChanged: () => load(tab),
+        })
+
+      const listNodes = []
+      if (loading) {
+        listNodes.push(React.createElement('div', { className: 'gm-empty', key: 'loading' }, t('panel.loading')))
+      } else if (rows.length === 0) {
+        listNodes.push(React.createElement('div', { className: 'gm-empty', key: 'empty' }, emptyText))
+      } else if (filtered.length === 0) {
+        listNodes.push(React.createElement('div', { className: 'gm-empty', key: 'noHit' }, t('search.none')))
+      } else if (grouped === null) {
+        for (const row of filtered) listNodes.push(cardOf(row))
+      } else {
+        for (const group of grouped) {
+          const open = expanded[group.category] === true
+          listNodes.push(
+            React.createElement(
+              'div',
+              { className: 'gm-group', key: 'g-' + group.category },
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-grouphead' + (open ? ' on' : ''),
+                  onClick: () =>
+                    setExpanded((prev) => ({ ...prev, [group.category]: !open })),
+                  'aria-expanded': open,
+                },
+                React.createElement('span', { className: 'gm-caret' }, open ? '▾' : '▸'),
+                React.createElement('span', { className: 'gm-grouptitle' }, t('cat.' + group.category)),
+                React.createElement('span', { className: 'gm-badge' }, t('group.count', { n: group.rows.length })),
+                group.locked > 0
+                  ? React.createElement('span', { className: 'gm-badge locked' }, t('group.lockedCount', { n: group.locked }))
+                  : null,
+              ),
+              open ? React.createElement('div', { className: 'gm-groupbody' }, group.rows.map(cardOf)) : null,
+            ),
+          )
+        }
+      }
+
       return React.createElement(
         'div',
         { className: 'gm-panel' },
@@ -1086,19 +1297,48 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             t('panel.refresh'),
           ),
         ),
-        loading
-          ? React.createElement('div', { className: 'gm-empty' }, t('panel.loading'))
-          : rows.length === 0
-            ? React.createElement('div', { className: 'gm-empty' }, emptyText)
-            : rows.map((row) =>
-                React.createElement(MemoryCard, {
-                  key: row.id,
-                  row,
-                  t,
-                  readOnly: tab === 'archive',
-                  onChanged: () => load(tab),
-                }),
-              ),
+        // 搜索框 + 视图切换
+        React.createElement(
+          'div',
+          { className: 'gm-row gm-searchrow' },
+          React.createElement('input', {
+            className: 'gm-search',
+            type: 'search',
+            value: query,
+            placeholder: t('search.placeholder'),
+            onChange: (e) => setQuery(e.target.value),
+          }),
+          query !== ''
+            ? React.createElement(
+                'button',
+                { className: 'gm-btn', onClick: () => setQuery('') },
+                t('search.clear'),
+              )
+            : null,
+          React.createElement(
+            'button',
+            {
+              className: 'gm-btn' + (view === 'compact' ? ' primary' : ''),
+              style: { marginLeft: 'auto' },
+              title: t('view.compactTitle'),
+              onClick: () => setView('compact'),
+            },
+            t('view.compact'),
+          ),
+          React.createElement(
+            'button',
+            {
+              className: 'gm-btn' + (view === 'full' ? ' primary' : ''),
+              title: t('view.fullTitle'),
+              onClick: () => setView('full'),
+            },
+            t('view.full'),
+          ),
+        ),
+        searching && !loading
+          ? React.createElement('div', { className: 'gm-count' }, t('search.hits', { n: filtered.length }))
+          : null,
+        ...listNodes,
         tab === 'organized'
           ? React.createElement(
               'div',
@@ -1160,6 +1400,29 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           ctx.slots.register(
             { name: 'settings.section', id: 'agent-memory', order: 24, label: () => t('panel.title'), locale: NS },
             () => React.createElement(MemoryPanel, { t }),
+          ),
+        )
+
+        // 3) 侧边栏入口 + 主面板页。
+        //
+        //    两个座位都由宿主自己的 sidebar / layout 插件声明,而这个包在运行时
+        //    并不依赖它们,所以两处都走 `slots.inject(seat, cb)`:宿主声明了才
+        //    注册,没有就让这个入口直接不存在,不会拖垮整个插件。
+        //
+        //    分工要说清楚:外壳拥有那一行的按钮、标签、高亮和折叠态,我们只负责
+        //    画图标(`sidebar.panellist` 的组件收到 {size, active});主面板按
+        //    `main` 槽的 key 分发,点侧边栏时宿主调 layout.selectPanel(id)。
+        ctx.slots.inject('sidebar.panellist', () =>
+          ctx.slots.register(
+            { name: 'sidebar.panellist', id: MEMORY_PANEL_ID, order: MEMORY_PANEL_ORDER, label: () => t('panel.title'), locale: NS },
+            MemoryPanelIcon,
+          ),
+        )
+
+        ctx.slots.inject('main', () =>
+          ctx.slots.register(
+            { name: 'main', key: MEMORY_PANEL_ID },
+            () => React.createElement(MemoryPage, { t }),
           ),
         )
       },

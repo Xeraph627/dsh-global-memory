@@ -325,13 +325,18 @@ test('bundle 结构:load 的 id 与包名一致,且交出 inject/apply', () => {
   assert.equal(typeof mod.apply, 'function')
 })
 
-test('apply 往 assistant-actions 和 settings.section 各注册一次', () => {
+test('apply 往 assistant-actions、settings.section、sidebar.panellist、main 各注册一次', () => {
   const { mod, log, React } = loadBundle({ fetchImpl: async () => jsonResponse(200, {}) })
   const { ctx, dicts } = makeCtx(log)
   mod.apply(ctx)
 
   const keys = log.registered.map((r) => r.opts.name)
-  assert.deepEqual(keys.sort(), ['conversation.chat.assistant-actions', 'settings.section'])
+  assert.deepEqual(keys.sort(), [
+    'conversation.chat.assistant-actions',
+    'main',
+    'settings.section',
+    'sidebar.panellist',
+  ])
 
   const action = log.registered.find((r) => r.opts.name === 'conversation.chat.assistant-actions')
   assert.equal(action.opts.id, 'global-memory')
@@ -343,6 +348,15 @@ test('apply 往 assistant-actions 和 settings.section 各注册一次', () => {
   // label 必须是 thunk:宿主每次投影都重读,切语言才能自动跟随
   assert.equal(typeof section.opts.label, 'function')
   assert.equal(section.opts.label(), 'Agent 记忆')
+
+  // 侧边栏入口:图标走 sidebar.panellist,主面板按同一个 id 作 main 的 key
+  const icon = log.registered.find((r) => r.opts.name === 'sidebar.panellist')
+  assert.equal(icon.opts.id, 'global-memory')
+  assert.equal(typeof icon.opts.label, 'function')
+  assert.equal(icon.opts.label(), 'Agent 记忆')
+
+  const page = log.registered.find((r) => r.opts.name === 'main')
+  assert.equal(page.opts.key, 'global-memory', 'main 的 key 必须和侧边栏 id 一致,否则点不进去')
 
   // 中英双语基线一次注册
   assert.equal(dicts.length, 1)
@@ -434,8 +448,14 @@ test('设置页:拉到列表并渲染条目,分类用中文标签', async () => 
   await new Promise((r) => setTimeout(r, 10))
   const rerendered = React.render(section.Component({ close() {} }))
 
-  const allText = textOf(rerendered)
-  assert.ok(allText.includes('主人爱吃大白饭'), '要能看到条目正文')
+  // 默认紧凑视图,分类是收起的 —— 先展开「关于主人」那一组
+  const head = find(rerendered, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  assert.ok(head !== undefined, '紧凑视图要有可点的分类头')
+  head.props.onClick()
+  const opened = React.render(section.Component({ close() {} }))
+
+  const allText = textOf(opened)
+  assert.ok(allText.includes('主人爱吃大白饭'), '展开分类后要能看到条目正文')
   assert.ok(allText.includes('关于主人'), '分类要显示中文标签')
   assert.ok(allText.includes('正式条目'))
 })
@@ -454,8 +474,151 @@ test('设置页:读失败给出可读错误,不白屏', async () => {
   assert.ok(text.includes('读取失败'), '要有可读错误')
 })
 
-test('接口返回非 JSON 时给出能定位的错,而不是 undefined', async () => {
+test('搜索:按正文子串过滤,空格分词全命中,清空后回到全量', async () => {
   const { mod, log, React } = loadBundle({
+    fetchImpl: async () =>
+      jsonResponse(200, {
+        ok: true,
+        scope: 'organized',
+        rows: [
+          { id: 'm1', text: '主人爱吃大白饭', category: 'user', origin: 'user', createdAt: 1, locked: true },
+          { id: 'm2', text: '项目路径在 D 盘', category: 'project', origin: 'agent', createdAt: 2, locked: false },
+          { id: 'm3', text: '主人讨厌香菜', category: 'user', origin: 'user', createdAt: 3, locked: true },
+        ],
+        stats: { organized: 3, raw: 0, archive: 0 },
+      }),
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  /** 找搜索框。 */
+  const searchBox = () =>
+    find(React.render(section.Component({ close() {} })), (n) => n.type === 'input' && n.props.type === 'search')[0]
+
+  // 搜索时一律平铺(不套折叠),所以命中项直接可见
+  searchBox().props.onChange({ target: { value: '香菜' } })
+  let text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('主人讨厌香菜'), '要能搜到命中项')
+  assert.ok(!text.includes('主人爱吃大白饭'), '不匹配的条目要被滤掉')
+  assert.ok(text.includes('命中 1 条'), '要报命中数')
+
+  // 空格分词:两个词都得在正文里
+  searchBox().props.onChange({ target: { value: '主人 大白饭' } })
+  text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('主人爱吃大白饭'), '分词全命中才留下')
+  assert.ok(!text.includes('主人讨厌香菜'), '缺一个词的不能留下')
+
+  // 搜不到时说一句,不是白屏
+  searchBox().props.onChange({ target: { value: 'zzz不存在zzz' } })
+  text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('没有匹配的记忆'), '搜不到要给人话')
+
+  // 清空回到全量
+  searchBox().props.onChange({ target: { value: '' } })
+  text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('主人爱吃大白饭') || text.includes('关于主人'), '清空后要回到全量(紧凑视图只显示分类头)')
+})
+
+test('紧凑视图:同分类折叠成一组,点开才出条目;展开视图全部平铺', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async () =>
+      jsonResponse(200, {
+        ok: true,
+        scope: 'organized',
+        rows: [
+          { id: 'm1', text: '主人爱吃大白饭', category: 'user', origin: 'user', createdAt: 1, locked: true },
+          { id: 'm2', text: '主人讨厌香菜', category: 'user', origin: 'user', createdAt: 2, locked: true },
+          { id: 'm3', text: '项目路径在 D 盘', category: 'project', origin: 'agent', createdAt: 3, locked: false },
+        ],
+        stats: { organized: 3, raw: 0, archive: 0 },
+      }),
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  /** 取当前树的分类头。 */
+  const heads = () =>
+    find(
+      React.render(section.Component({ close() {} })),
+      (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'),
+    )
+
+  // 默认紧凑:两个分类各一个头,条目本身收着
+  let current = heads()
+  assert.equal(current.length, 2, '两个分类要各成一组')
+  let text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(!text.includes('主人爱吃大白饭'), '默认收起时不该看到条目正文')
+  assert.ok(text.includes('关于主人'), '但分类名要露出来')
+  assert.ok(text.includes('项目与环境'), '第二个分类也要露出来')
+
+  // 展开「关于主人」:组内 2 条出来,另一组仍收着
+  heads()[0].props.onClick()
+  text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('主人爱吃大白饭'), '展开后要看到这一组的条目')
+  assert.ok(text.includes('主人讨厌香菜'))
+  assert.ok(!text.includes('项目路径在 D 盘'), '别把另一组也一起展开了')
+
+  // 切到展开视图:全部平铺,没有分类头
+  const fullBtn = find(
+    React.render(section.Component({ close() {} })),
+    (n) => n.type === 'button' && textOf(n) === '展开',
+  )[0]
+  fullBtn.props.onClick()
+  const fullTree = React.render(section.Component({ close() {} }))
+  assert.equal(heads().length, 0, '展开视图不该有分类头')
+  text = textOf(fullTree)
+  assert.ok(text.includes('主人爱吃大白饭') && text.includes('项目路径在 D 盘'), '展开视图要平铺所有条目')
+})
+
+test('侧边栏主面板:同一个面板挂到 main 槽,带自己的滚动区', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async () =>
+      jsonResponse(200, {
+        ok: true,
+        scope: 'organized',
+        rows: [{ id: 'm1', text: '主人爱吃大白饭', category: 'user', origin: 'user', createdAt: 1, locked: true }],
+        stats: { organized: 1, raw: 0, archive: 0 },
+      }),
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+
+  const page = log.registered.find((r) => r.opts.name === 'main')
+  const tree = React.render(page.Component({}))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const rerendered = React.render(page.Component({}))
+
+  // 外层是面板页容器,不是设置页那种悬浮小卡
+  assert.equal(rerendered.props.className.includes('gm-page'), true, '要挂面板页容器')
+  assert.equal(rerendered.props['data-dsh-global-memory-view'], '', '要带语义锚点给皮肤用')
+
+  // 标题 + 独立滚动区
+  const text = textOf(rerendered)
+  assert.ok(text.includes('Agent 记忆'), '面板页要有标题')
+  assert.ok(
+    find(rerendered, (n) => n.props && typeof n.props.className === 'string' && n.props.className.includes('gm-pagescroll')).length > 0,
+    '要自带滚动区,别让整页跟着记忆条数拉长',
+  )
+
+  // 侧边栏图标只画 glyph,不抢按钮和标签的活
+  const icon = log.registered.find((r) => r.opts.name === 'sidebar.panellist')
+  const glyph = React.render(icon.Component({ size: 16, active: true }))
+  assert.equal(glyph.type, 'svg', '图标组件要交出 svg')
+  assert.equal(glyph.props['data-dsh-panel-entry'], 'global-memory', '要带皮肤认领用的标记')
+  assert.equal(glyph.props.width, 16, '尺寸要跟外壳给的一致')
+  assert.equal(glyph.props['aria-hidden'], 'true', '图标是装饰,不该被读屏念')
+})
+
+test('接口返回非 JSON 时给出能定位的错,而不是 undefined', async () => {  const { mod, log, React } = loadBundle({
     fetchImpl: async () => ({
       ok: true,
       status: 200,
