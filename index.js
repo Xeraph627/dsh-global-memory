@@ -906,36 +906,52 @@ export function apply(ctx, config) {
       organizeProvider: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
     }
 
+    /**
+     * 读一次本命名空间的配置快照和 revision。
+     *
+     * revision 必须跟着配置一起给前端,而且**每次写完都要重读** —— 宿主的
+     * mutate 是乐观锁:传了 expectedRevision 就必须和当前一致,否则报
+     * `changed since it was read`。前端如果一直拿打开页面时那个旧 revision,
+     * 保存一次之后第二次保存必然失败。
+     *
+     * @returns {{ revision: number|undefined }} 当前 revision
+     */
+    const readRevision = () => {
+      const settings = ctx.get('settings')
+      try {
+        const rows = settings?.describe?.({ redactSecrets: true })
+        const mine = Array.isArray(rows) ? rows.find((row) => String(row?.ns) === name) : undefined
+        return { revision: typeof mine?.revision === 'number' ? mine.revision : undefined }
+      } catch {
+        // describe 失败不该让读写整条路断掉:传 undefined 表示「不校验版本」
+        return { revision: undefined }
+      }
+    }
+
+    /** 当前可改项的快照,给界面回填用。 */
+    const editableSnapshot = () => ({
+      autoMemory: cfg.autoMemory,
+      hintEnabled: cfg.hintEnabled,
+      injectBudgetChars: cfg.injectBudgetChars,
+      maxWritesPerTurn: cfg.maxWritesPerTurn,
+      organizedRawDisposition: cfg.organizedRawDisposition,
+      organizeModel: cfg.organizeModel,
+      organizeProvider: cfg.organizeProvider,
+    })
+
     ctx.effect(
       () =>
         route(webServer, '/settings/read', async () => {
           // 先重读一次,保证界面显示的是文件里真正生效的值,
           // 而不是插件启动那一刻的快照。
           refreshConfig()
-          const settings = ctx.get('settings')
-          let revision
-          try {
-            const rows = settings?.describe?.({ redactSecrets: true })
-            const mine = Array.isArray(rows) ? rows.find((row) => String(row?.ns) === name) : undefined
-            revision = mine?.revision
-          } catch {
-            // describe 失败不影响读值:cfg 里已经是可用的配置
-          }
           return {
             body: {
               ok: true,
               ns: name,
               // 可改项
-              editable: {
-                autoMemory: cfg.autoMemory,
-                hintEnabled: cfg.hintEnabled,
-                injectBudgetChars: cfg.injectBudgetChars,
-                maxWritesPerTurn: cfg.maxWritesPerTurn,
-                organizedRawDisposition: cfg.organizedRawDisposition,
-                organizeModel: cfg.organizeModel,
-                organizeProvider: cfg.organizeProvider,
-              },
-              revision,
+              editable: editableSnapshot(),
+              revision: readRevision().revision,
               // 只读项:界面只展示,不给改
               locked: {
                 allowLanAccess: cfg.allowLanAccess,
@@ -972,9 +988,13 @@ export function apply(ctx, config) {
           try {
             await settings.mutate(name, ops, typeof body?.revision === 'number' ? body.revision : undefined)
           } catch (error) {
-            // 版本冲突(别人同时改了配置)要能认出来,别糊成一句「保存失败」
+            // 版本冲突(别人同时改了配置)要能认出来,别糊成一句「保存失败」。
+            // 顺手把最新 revision 带回去,前端可以据此重新读一次再重试。
             const message = error instanceof Error ? error.message : String(error)
-            return { status: 409, body: { ok: false, error: 'write-failed', message } }
+            return {
+              status: 409,
+              body: { ok: false, error: 'write-failed', message, revision: readRevision().revision },
+            }
           }
 
           // 改完立刻让运行时看到新值,不然界面显示已保存、行为却没变。
@@ -985,19 +1005,75 @@ export function apply(ctx, config) {
             body: {
               ok: true,
               refreshed,
-              editable: {
-                autoMemory: cfg.autoMemory,
-                hintEnabled: cfg.hintEnabled,
-                injectBudgetChars: cfg.injectBudgetChars,
-                maxWritesPerTurn: cfg.maxWritesPerTurn,
-                organizedRawDisposition: cfg.organizedRawDisposition,
-                organizeModel: cfg.organizeModel,
-                organizeProvider: cfg.organizeProvider,
-              },
+              editable: editableSnapshot(),
+              // 写完必须回传新 revision:下一次保存要用它,否则乐观锁必冲突
+              revision: readRevision().revision,
             },
           }
         }),
       `${name}: route/settings-write`,
+    )
+
+    // --- 模型目录:给「AI 整理用哪个模型」做下拉选择 ---
+    //
+    // 让用户手打 `provider/model` 是件很糟糕的事:模型 id 又长又难记,
+    // 打错了要等到整理时才报错。这里枚举宿主真实可用的 provider 和模型,
+    // 前端做成两级下拉。
+    //
+    // 跟整理时的解析顺序对齐:留空 = 跟随会话默认,所以顺带把默认选出来
+    // 给界面显示。
+
+    ctx.effect(
+      () =>
+        route(webServer, '/settings/models', async () => {
+          const llm = ctx.get('llm')
+          if (llm === undefined || llm === null) {
+            return { body: { ok: true, providers: [], defaultSelection: null, unavailable: 'no-llm' } }
+          }
+
+          /** @type {Array<{id: string, name: string, models: Array<{id: string, name: string}>}>} */
+          const providers = []
+          let listProviders = []
+          try {
+            listProviders = typeof llm.listProviders === 'function' ? llm.listProviders() : []
+          } catch {
+            listProviders = []
+          }
+          for (const p of Array.isArray(listProviders) ? listProviders : []) {
+            const id = String((p && p.id) || '').trim()
+            if (id === '') continue
+            /** @type {Array<{id: string, name: string}>} */
+            let models = []
+            try {
+              const list = typeof llm.listModels === 'function' ? await llm.listModels(id) : []
+              models = (Array.isArray(list) ? list : [])
+                .map((m) => ({
+                  id: String((m && m.id) || '').trim(),
+                  name: String((m && m.name) || (m && m.id) || '').trim(),
+                }))
+                .filter((m) => m.id !== '')
+            } catch {
+              // 单个 provider 拉不到目录就跳过,别让它拖垮整个列表
+            }
+            if (models.length > 0) {
+              providers.push({ id, name: String((p && p.name) || id).trim() || id, models })
+            }
+          }
+
+          // 整理时的默认选择,和 resolveOrganizeModel 的兜底逻辑一致
+          let defaultSelection = null
+          try {
+            const sel = ctx.get('agentDefaultModel')?.currentSelection?.()
+            if (sel && sel.provider && sel.model) {
+              defaultSelection = { provider: String(sel.provider), model: String(sel.model) }
+            }
+          } catch {
+            defaultSelection = null
+          }
+
+          return { body: { ok: true, providers, defaultSelection } }
+        }),
+      `${name}: route/settings-models`,
     )
 
     // --- 回滚到某一代整理结果 ---

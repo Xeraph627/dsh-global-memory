@@ -191,6 +191,25 @@ function settingsReadResponse(overrides = {}) {
   })
 }
 
+/**
+ * `/settings/models` 的标准应答(模型目录)。
+ *
+ * 选项界面打开时会拉一次模型目录给「整理用哪个模型」做下拉。
+ * 给一份有内容的目录,顺带覆盖选择器那条路。
+ * @param {object} [opts] 覆盖项
+ */
+function settingsModelsResponse(opts = {}) {
+  return jsonResponse(200, {
+    ok: true,
+    providers: [
+      { id: 'p1', name: 'P1', models: [{ id: 'm1', name: 'M1' }, { id: 'm2', name: 'M2' }] },
+      { id: 'p2', name: 'P2', models: [{ id: 'm3', name: 'M3' }] },
+    ],
+    defaultSelection: { provider: 'p1', model: 'm1' },
+    ...opts,
+  })
+}
+
 /** 从渲染树里按条件找节点。 */
 function find(node, pred, acc = []) {  if (!node) return acc
   if (Array.isArray(node)) {
@@ -244,7 +263,7 @@ function makeDocument(log) {
  * 在沙箱里跑 client.js,返回它交出的模块定义。
  * `fetchImpl` 用来注入假响应。
  */
-function loadBundle({ fetchImpl, confirmImpl } = {}) {
+function loadBundle({ fetchImpl, confirmImpl, handleModelsItself = false } = {}) {
   const log = { styles: [], sets: [], fetches: [], registered: [] }
   const doc = makeDocument(log)
   const React = makeReact(log)
@@ -269,6 +288,12 @@ function loadBundle({ fetchImpl, confirmImpl } = {}) {
     clearTimeout,
     fetch: async (url, init) => {
       log.fetches.push({ url, init })
+      // 模型目录是选项界面的附带请求,绝大多数用例不关心它,统一兜一份。
+      // 想测降级路径的用例在 fetchImpl 里显式处理 /settings/models,
+      // 由下面这个判断放行 —— 否则它们永远走不到自己的分支。
+      if (String(url).includes('/settings/models') && !handleModelsItself) {
+        return settingsModelsResponse()
+      }
       return fetchImpl(url, init)
     },
     location: { href: 'http://127.0.0.1:8080/' },
@@ -670,9 +695,12 @@ test('选项:读出配置并渲染开关,安全项只显示不给改', async () 
   assert.ok(text.includes('选项'), '要有选项区标题')
   assert.ok(text.includes('让模型自己判断该记什么'), '要有自动记忆开关')
 
-  // 自动记忆读出来是 true,勾选框该是勾上的
-  const auto = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
-  assert.equal(auto.props.checked, true, '要反映当前配置')
+  // 自动记忆读出来是 true,开关该是打开状态
+  // 开关是 span[role=switch],不是原生 checkbox —— 原生那个小方框在这个
+  // 宽度里太弱,和本体设置页也不统一。
+  const auto = find(tree, (n) => n.props && n.props.role === 'switch')[0]
+  assert.ok(auto, '要有开关控件')
+  assert.equal(auto.props['aria-checked'], 'true', '要反映当前配置')
 
   // 安全项:露名字和文件路径,但**没有**对应的可改控件
   assert.ok(text.includes('只能在配置文件里改'), '要有只读区标题')
@@ -698,6 +726,7 @@ test('选项:改开关立刻提交,只发白名单字段', async () => {
         return jsonResponse(200, {
           ok: true,
           refreshed: true,
+          revision: 1,
           editable: {
             autoMemory: true,
             hintEnabled: false,
@@ -720,8 +749,8 @@ test('选项:改开关立刻提交,只发白名单字段', async () => {
   await new Promise((r) => setTimeout(r, 10))
 
   const tree = React.render(section.Component({ close() {} }))
-  const auto = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
-  await auto.props.onChange({ target: { checked: true } })
+  const auto = find(tree, (n) => n.props && n.props.role === 'switch')[0]
+  await auto.props.onClick()
   await new Promise((r) => setTimeout(r, 10))
 
   const write = seen.find((s) => s.url.includes('/settings/write'))
@@ -733,6 +762,176 @@ test('选项:改开关立刻提交,只发白名单字段', async () => {
   // 保存成功要给反馈
   const after = textOf(React.render(section.Component({ close() {} })))
   assert.ok(after.includes('已保存'), '要告诉用户存好了')
+})
+
+test('选项:连续保存两次不会撞乐观锁', async () => {
+  // 回归用例。宿主的 mutate 带 expectedRevision 就是乐观锁:每次写入都
+  // 会把 revision 加一,前端如果一直用打开页面时那个旧值,第二次保存必报
+  // `changed since it was read`。所以写成功后必须把新 revision 存回去。
+  const writes = []
+  let revision = 1
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        return jsonResponse(200, {
+          ok: true,
+          ns: 'global-memory',
+          revision,
+          editable: {
+            autoMemory: false,
+            hintEnabled: false,
+            injectBudgetChars: 4000,
+            maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive',
+            organizeModel: '',
+            organizeProvider: '',
+          },
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: ['injectBudgetChars'],
+        })
+      }
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        // 模拟宿主的乐观锁:revision 对不上就报冲突
+        if (typeof body.revision === 'number' && body.revision !== revision) {
+          return jsonResponse(409, {
+            ok: false,
+            error: 'write-failed',
+            message: `settings namespace "global-memory" changed since it was read (expected revision ${body.revision}, now ${revision})`,
+            revision,
+          })
+        }
+        revision += 1
+        return jsonResponse(200, {
+          ok: true,
+          refreshed: true,
+          revision,
+          editable: {
+            autoMemory: true,
+            hintEnabled: true,
+            injectBudgetChars: 4000,
+            maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive',
+            organizeModel: '',
+            organizeProvider: '',
+          },
+        })
+      }
+      if (url.includes('/settings/models')) {
+        return jsonResponse(200, { ok: true, providers: [], defaultSelection: null })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 第一次:打开自动记忆
+  let tree = React.render(section.Component({ close() {} }))
+  const first = find(tree, (n) => n.props && n.props.role === 'switch')[0]
+  await first.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 第二次:打开中途提醒 —— 这一步以前必报 revision 冲突
+  tree = React.render(section.Component({ close() {} }))
+  const second = find(tree, (n) => n.props && n.props.role === 'switch')[1]
+  await second.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(writes.length, 2, '两次都该发出写请求')
+  assert.equal(writes[1].revision, 2, '第二次要用第一次写回的新 revision')
+
+  const after = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(!after.includes('changed since it was read'), '不该再出现版本冲突')
+  assert.ok(after.includes('已保存'), '第二次也要保存成功')
+})
+
+test('选项:模型从选择器里挑,不用手打 provider/model', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    handleModelsItself: true,
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        return settingsReadResponse({ organizeProvider: 'p1', organizeModel: 'm1' })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        return jsonResponse(200, {
+          ok: true,
+          revision: 5,
+          editable: {
+            autoMemory: false,
+            hintEnabled: false,
+            injectBudgetChars: 4000,
+            maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive',
+            organizeModel: 'm3',
+            organizeProvider: 'p2',
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const selects = find(tree, (n) => n.type === 'select')
+  assert.ok(selects.length >= 2, '要有 provider 和模型两个下拉')
+
+  // provider 下拉里该有宿主给的选项
+  const providerSelect = selects[0]
+  const values = providerSelect.children.map((o) => o.props.value)
+  assert.ok(values.includes('p1') && values.includes('p2'), 'provider 要来自宿主目录')
+
+  // 换到 p2:model 该跟着清空(旧 model 不属于新 provider)
+  await providerSelect.props.onChange({ target: { value: 'p2' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  const patch = writes[0].patch
+  assert.equal(patch.organizeProvider, 'p2')
+  assert.equal(patch.organizeModel, '', '换了 provider 之后不匹配的 model 要清掉')
+  // 两个字段必须合成一次写,否则第二次会撞 revision
+  assert.equal(writes.length, 1, 'provider 和 model 要一次写完')
+})
+
+test('选项:模型目录不可用时退回手动输入,功能不消失', async () => {
+  const { mod, log, React } = loadBundle({
+    handleModelsItself: true,
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/models')) {
+        // 宿主没有 llm 服务时的应答形状
+        return jsonResponse(200, { ok: true, providers: [], defaultSelection: null, unavailable: 'no-llm' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  // 没有下拉,但要能手动填 —— 不能因为拉不到目录就把这项功能拿掉
+  assert.equal(find(tree, (n) => n.type === 'select').length, 0, '目录不可用时不画下拉')
+  const textInputs = find(tree, (n) => n.type === 'input' && n.props.type === 'text')
+  assert.ok(textInputs.length >= 2, '要退回两个手动输入框')
+  const text = textOf(tree)
+  assert.ok(text.includes('只能手动填写'), '要说明为什么是手填')
 })
 
 test('选项:整理后 raw 去向是三选一单选,默认归档,选删除会警告', async () => {
@@ -750,7 +949,11 @@ test('选项:整理后 raw 去向是三选一单选,默认归档,选删除会警
   await new Promise((r) => setTimeout(r, 10))
   const tree = React.render(section.Component({ close() {} }))
 
-  const radios = find(tree, (n) => n.type === 'input' && n.props.type === 'radio')
+  // 按 name 认出「流水去向」那一组 —— 模型选择器里也有一个 radio
+  const radios = find(
+    tree,
+    (n) => n.type === 'input' && n.props.type === 'radio' && n.props.name === 'gm-raw-disposition',
+  )
   assert.equal(radios.length, 3, '三个去向各一个单选')
   // 默认归档
   assert.equal(radios[0].props.checked, true, '默认该是归档')

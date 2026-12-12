@@ -52,6 +52,9 @@ async function boot({
   failMutate = false,
   settingsValue: initialSettings,
   config: extraConfig,
+  llmProviders,
+  llmModels = {},
+  llmModelThrows = [],
 } = {}) {
   const routes = new Map()
   const tools = new Map()
@@ -129,11 +132,17 @@ async function boot({
         }
       }
       if (key === 'llm') {
-        if (llm === undefined) return undefined
+        if (llm === undefined && llmProviders === undefined) return undefined
         return {
           stream(options) {
             llmCalls.push(options)
             return llm(options)
+          },
+          // 模型目录:设置页的下拉靠这两个枚举
+          listProviders: () => (Array.isArray(llmProviders) ? llmProviders : []),
+          async listModels(provider) {
+            if (llmModelThrows.includes(provider)) throw new Error('拉不到目录')
+            return llmModels[provider] || []
           },
         }
       }
@@ -154,6 +163,12 @@ async function boot({
           async mutate(ns, ops, expectedRevision) {
             mutateCalls.push({ ns, ops, expectedRevision })
             if (failMutate) throw new Error('版本冲突')
+            // 和真宿主一样做乐观锁:传了 expectedRevision 就必须和当前一致
+            if (typeof expectedRevision === 'number' && expectedRevision !== settingsRevision) {
+              throw new Error(
+                `settings namespace "${ns}" changed since it was read (expected revision ${expectedRevision}, now ${settingsRevision})`,
+              )
+            }
             for (const op of ops) {
               if (op.op === 'set' && Array.isArray(op.path)) settingsValue[op.path[0]] = op.value
             }
@@ -637,6 +652,91 @@ test('/settings/write 改完 maxWritesPerTurn 会立刻影响写入额度', asyn
 
   // 新上限立刻生效
   assert.equal((await write('第三条')).ok, true, '改完上限要立刻生效')
+})
+
+test('/settings/write 成功时回传新 revision,否则第二次保存必冲突', async () => {
+  // 回归用例。宿主的 mutate 是乐观锁:带 expectedRevision 就必须和当前一致,
+  // 每次写入把 revision 加一。接口如果不把新 revision 返回,前端只能一直用
+  // 打开页面时那个旧值 —— 于是「改一个保存成功,再改一个就报
+  // changed since it was read」。
+  const { routes } = await boot()
+  const first = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/settings/read')).text,
+  )
+  assert.equal(first.revision, 0, '初始 revision 是 0')
+
+  const w1 = JSON.parse(
+    (
+      await call(routes, '/dsh-global-memory-api/settings/write', {
+        method: 'POST',
+        body: { patch: { autoMemory: true }, revision: first.revision },
+      })
+    ).text,
+  )
+  assert.equal(w1.ok, true)
+  assert.equal(w1.revision, 1, '写完必须回传新 revision')
+
+  // 用回传的 revision 再写一次,不该冲突
+  const w2out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { hintEnabled: true }, revision: w1.revision },
+  })
+  assert.equal(w2out.status, 200, '用新 revision 第二次保存要成功')
+  assert.equal(JSON.parse(w2out.text).revision, 2)
+
+  // 反过来:故意用旧 revision 才该冲突,并且冲突时也要带回最新 revision
+  const w3 = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { autoMemory: false }, revision: 0 },
+  })
+  assert.equal(w3.status, 409)
+  const body3 = JSON.parse(w3.text)
+  assert.equal(body3.error, 'write-failed')
+  assert.equal(body3.revision, 2, '冲突时要带回最新 revision,好让前端重试')
+})
+
+test('/settings/models 枚举宿主可用的 provider 和模型', async () => {
+  const { routes } = await boot({
+    llmProviders: [
+      { id: 'p1', name: 'P1' },
+      { id: 'p2', name: 'P2' },
+      { id: 'empty', name: '空' }, // 没有模型的 provider 不该出现
+    ],
+    llmModels: {
+      p1: [{ id: 'm1', name: 'M1' }, { id: 'm2', name: 'M2' }],
+      p2: [{ id: 'm3', name: 'M3' }],
+      empty: [],
+    },
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/models')
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.providers.length, 2, '没有模型的 provider 要跳过')
+  assert.deepEqual(body.providers[0].models.map((m) => m.id), ['m1', 'm2'])
+  assert.equal(body.providers[1].id, 'p2')
+})
+
+test('/settings/models 在宿主没有 llm 时给空目录并说明原因', async () => {
+  const { routes } = await boot() // 不传 llm
+  const out = await call(routes, '/dsh-global-memory-api/settings/models')
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true, '这不是错误,只是没有目录可用')
+  assert.deepEqual(body.providers, [])
+  assert.equal(body.unavailable, 'no-llm')
+})
+
+test('/settings/models 单个 provider 拉目录失败不影响其他', async () => {
+  const { routes } = await boot({
+    llmProviders: [{ id: 'bad', name: '坏' }, { id: 'good', name: '好' }],
+    llmModels: { good: [{ id: 'm1', name: 'M1' }] },
+    llmModelThrows: ['bad'],
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/models')
+  const body = JSON.parse(out.text)
+  assert.equal(body.providers.length, 1, '坏的那个跳过,好的照常给')
+  assert.equal(body.providers[0].id, 'good')
 })
 
 test('/organize/apply 成功后按配置处置 raw:默认归档', async () => {

@@ -144,6 +144,22 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-ok{margin-top:2px;font-size:12px;color:var(--dsw-alias-brand-primary)}',
       '.gm-locked{margin-top:4px;display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px dashed var(--dsw-alias-border-l1);border-radius:8px}',
       '.gm-codepath{font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:2px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);align-self:flex-start}',
+      // 开关行:文字在左,拨杆在右,和 DSH 本体的设置页一个排法
+      '.gm-optrowSwitch{flex-direction:row;align-items:flex-start;justify-content:space-between;gap:16px}',
+      '.gm-optrowSwitch .gm-opttext{flex:1 1 auto}',
+      // 拨杆。原生 checkbox 在这个宽度里又小又弱,换成这个更像本体风格
+      '.gm-switch{position:relative;width:38px;height:22px;border-radius:999px;flex:none;margin-top:1px;cursor:pointer;outline:none;vertical-align:middle;display:inline-block;background:color-mix(in srgb,var(--dsw-alias-border-l1) 82%,var(--dsw-alias-label-secondary));box-shadow:inset 0 1px 2px rgba(0,0,0,.14);transition:background .2s ease,box-shadow .2s ease}',
+      '.gm-switch::after{content:"";position:absolute;top:3px;left:3px;width:16px;height:16px;border-radius:999px;background:var(--dsw-alias-label-primary-foreground);box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform .24s cubic-bezier(.34,1.56,.64,1),width .16s ease}',
+      '.gm-switch:active::after{width:20px}',
+      '.gm-switch.on{background:var(--dsw-alias-brand-primary)}',
+      '.gm-switch.on::after{transform:translateX(16px)}',
+      '.gm-switch.on:active::after{width:20px;transform:translateX(12px)}',
+      '.gm-switch:focus-visible{box-shadow:0 0 0 2px var(--dsw-alias-brand-primary)}',
+      '.gm-switch[aria-disabled="true"]{opacity:.5;cursor:default}',
+      // 模型选择器
+      '.gm-optblock{display:flex;flex-direction:column;gap:6px}',
+      '.gm-select{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;max-width:320px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-modelpicks{display:flex;flex-direction:column;gap:6px;margin-top:2px}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -312,6 +328,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.organizeModelHint': '留空 = 跟随你当前会话的默认模型。',
         'opt.organizeProvider': 'Provider',
         'opt.organizeProviderHint': '一般只需填模型名。留空 = 跟随宿主默认。',
+        'opt.modelFollow': '跟随当前默认',
+        'opt.modelFollowHint': '跟随当前默认模型:{model}',
+        'opt.modelPick': '选模型',
+        'opt.modelUnavailable': '宿主没有提供模型目录,只能手动填写。',
+        'opt.modelNoModels': '没有可用的模型目录。',
+        'opt.modelManual': '手动填写',
         'opt.lockedTitle': '只能在配置文件里改',
         'opt.lockedDesc': '安全相关项不放在界面里,免得手滑把记忆库对局域网敞开。要改请编辑文件:',
         'opt.nextSession': '下个会话生效',
@@ -1219,6 +1241,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
       const [note, setNote] = React.useState('')
+      /** 宿主可用的 provider / 模型目录,给「整理用哪个模型」做下拉 */
+      const [catalog, setCatalog] = React.useState(null)
 
       const load = React.useCallback(async () => {
         setErr('')
@@ -1235,30 +1259,80 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         load()
       }, [load])
 
+      // 模型目录单独拉:拉不到就退回手动输入,不能让整块选项跟着挂掉
+      React.useEffect(() => {
+        let alive = true
+        api('/settings/models')
+          .then((out) => {
+            if (!alive) return
+            if (out && out.ok) {
+              setCatalog({
+                providers: Array.isArray(out.providers) ? out.providers : [],
+                defaultSelection: out.defaultSelection || null,
+                unavailable: out.unavailable || '',
+              })
+            } else {
+              setCatalog({ providers: [], defaultSelection: null, unavailable: 'error' })
+            }
+          })
+          .catch(() => {
+            if (alive) setCatalog({ providers: [], defaultSelection: null, unavailable: 'error' })
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
+
       /**
-       * 提交一处改动。成功就用地回填的状态刷新界面,失败保留原值并报错。
-       * @param {string} key 字段名
-       * @param {unknown} value 新值
+       * 提交改动。可以一次改多个字段 —— 多个字段必须合成一次 mutate,
+       * 否则每次写入都会 bump revision,第二次就撞乐观锁了。
+       *
+       * @param {object} patch 要改的字段
        */
-      const write = async (key, value) => {
+      const writePatch = async (patch) => {
         if (busy) return
         setBusy(true)
         setErr('')
         setNote('')
         try {
-          const out = await api('/settings/write', { patch: { [key]: value }, revision: state && state.revision })
+          const out = await api('/settings/write', { patch, revision: state && state.revision })
           if (out && out.ok) {
-            setState((prev) => (prev === null ? prev : { ...prev, editable: out.editable }))
+            setState((prev) =>
+              prev === null
+                ? prev
+                : {
+                    ...prev,
+                    editable: out.editable || prev.editable,
+                    // 换上新 revision,下次保存才不会撞乐观锁
+                    revision: typeof out.revision === 'number' ? out.revision : prev.revision,
+                  },
+            )
             setNote(t('opt.saved'))
           } else {
+            // 冲突时后端会带回最新 revision:先接住它,再提示用户重试
+            if (out && typeof out.revision === 'number') {
+              setState((prev) => (prev === null ? prev : { ...prev, revision: out.revision }))
+            }
             setErr(t('opt.errSave', { msg: (out && (out.message || out.error)) || '' }))
           }
         } catch (error) {
+          // api() 把 payload 挂在 err.payload 上,冲突时也能拿到新 revision
+          const payload = error && error.payload
+          if (payload && typeof payload.revision === 'number') {
+            setState((prev) => (prev === null ? prev : { ...prev, revision: payload.revision }))
+          }
           setErr(t('opt.errSave', { msg: (error && error.message) || '' }))
         } finally {
           setBusy(false)
         }
       }
+
+      /**
+       * 提交一个字段的改动。
+       * @param {string} key 字段名
+       * @param {unknown} value 新值
+       */
+      const write = (key, value) => writePatch({ [key]: value })
 
       if (state === null) {
         return React.createElement(
@@ -1275,24 +1349,43 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const locked = state.locked || {}
       const nextOnly = Array.isArray(state.nextSessionOnly) ? state.nextSessionOnly : []
 
-      /** 一行「开关」。 */
-      const toggle = (key, label, hint) =>
-        React.createElement(
-          'label',
-          { className: 'gm-optrow', key },
-          React.createElement('input', {
-            type: 'checkbox',
-            checked: ed[key] === true,
-            disabled: busy,
-            onChange: (e) => write(key, e.target.checked),
-          }),
+      /**
+       * 一行「开关」。
+       *
+       * 用 span 画开关而不是原生 checkbox:原生的那个小方框在这个宽度里
+       * 显得又小又弱,和 DSH 本体的设置页也不统一。这里保持无障碍语义
+       * (role/aria-checked/tabIndex + 键盘响应),只是换成拨杆外观。
+       */
+      const toggle = (key, label, hint) => {
+        const on = ed[key] === true
+        const flip = () => {
+          if (!busy) write(key, !on)
+        }
+        return React.createElement(
+          'div',
+          { className: 'gm-optrow gm-optrowSwitch', key },
           React.createElement(
             'span',
             { className: 'gm-opttext' },
             React.createElement('span', { className: 'gm-optlabel' }, label),
             hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
           ),
+          React.createElement('span', {
+            className: 'gm-switch' + (on ? ' on' : ''),
+            role: 'switch',
+            tabIndex: 0,
+            'aria-checked': on ? 'true' : 'false',
+            'aria-disabled': busy ? 'true' : undefined,
+            'data-key': key,
+            onClick: flip,
+            onKeyDown: (e) => {
+              if (!e || (e.key !== 'Enter' && e.key !== ' ')) return
+              if (typeof e.preventDefault === 'function') e.preventDefault()
+              flip()
+            },
+          }),
         )
+      }
 
       /** 一行数字输入。失焦才提交,避免边打字边发请求。 */
       const number = (key, label, hint, min, max) => {
@@ -1364,6 +1457,143 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           }),
         )
 
+      /**
+       * 「AI 整理用哪个模型」:两级下拉。
+       *
+       * 手打 `provider/model` 很难受 —— 模型 id 又长又难记,打错了要等到
+       * 真去整理时才报错。这里直接枚举宿主可用的 provider 和模型。
+       *
+       * 保留一个「跟随当前默认」选项(存空值),因为大多数人根本不需要
+       * 指定;顺带把当前默认是哪个模型显示出来,免得用户不知道在跟谁。
+       *
+       * 目录拉不到时退回手动输入,不能让这块功能直接消失。
+       */
+      const modelPicker = () => {
+        const provider = String(ed.organizeProvider || '')
+        const model = String(ed.organizeModel || '')
+        const following = provider === '' && model === ''
+
+        const providers = catalog && Array.isArray(catalog.providers) ? catalog.providers : []
+        const noCatalog = catalog !== null && providers.length === 0
+        // 目录不可用:退回手动填,至少还能用
+        const manual = noCatalog || (catalog && catalog.unavailable)
+
+        const defaultLabel =
+          catalog && catalog.defaultSelection
+            ? String(catalog.defaultSelection.provider) + ' / ' + String(catalog.defaultSelection.model)
+            : ''
+
+        const group = providers.find((p) => p.id === provider)
+        const models = group ? group.models : []
+
+        /** 选 provider:顺手把不匹配的 model 清掉,避免留下无效组合。 */
+        const pickProvider = (nextProvider) => {
+          if (busy) return
+          const g = providers.find((p) => p.id === nextProvider)
+          const ids = g ? g.models.map((m) => m.id) : []
+          const keepModel = model !== '' && ids.includes(model)
+          // 两个字段合成一次写:分开写会各自 bump revision,第二次必冲突
+          writePatch(keepModel || model === '' ? { organizeProvider: nextProvider } : { organizeProvider: nextProvider, organizeModel: '' })
+        }
+
+        const row = (label, hint, child) =>
+          React.createElement(
+            'div',
+            { className: 'gm-optrow gm-optrowTop' },
+            React.createElement(
+              'span',
+              { className: 'gm-opttext' },
+              React.createElement('span', { className: 'gm-optlabel' }, label),
+              hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
+            ),
+            child,
+          )
+
+        if (manual) {
+          return React.createElement(
+            'div',
+            { className: 'gm-optblock' },
+            React.createElement('div', { className: 'gm-optlabel' }, t('opt.organizeModel')),
+            React.createElement('div', { className: 'gm-hint' }, t('opt.modelUnavailable')),
+            text('organizeProvider', t('opt.organizeProvider'), t('opt.organizeProviderHint')),
+            text('organizeModel', t('opt.organizeModel'), t('opt.organizeModelHint')),
+          )
+        }
+
+        return React.createElement(
+          'div',
+          { className: 'gm-optblock' },
+          React.createElement('div', { className: 'gm-optlabel' }, t('opt.organizeModel')),
+          React.createElement(
+            'div',
+            { className: 'gm-hint' },
+            following && defaultLabel
+              ? t('opt.modelFollowHint', { model: defaultLabel })
+              : t('opt.organizeModelHint'),
+          ),
+
+          // 「跟随默认」开关:开着就清空两个字段
+          React.createElement(
+            'label',
+            { className: 'gm-choice' + (following ? ' on' : '') },
+            React.createElement('input', {
+              type: 'radio',
+              name: 'gm-model-mode',
+              checked: following,
+              disabled: busy,
+              onChange: () => {
+                if (busy) return
+                // 清空两个字段 = 跟随默认,一次写完
+                writePatch({ organizeProvider: '', organizeModel: '' })
+              },
+            }),
+            React.createElement('span', null, t('opt.modelFollow')),
+          ),
+
+          following
+            ? null
+            : React.createElement(
+                'div',
+                { className: 'gm-modelpicks' },
+                React.createElement(
+                  'div',
+                  { className: 'gm-optrow gm-optrowTop' },
+                  React.createElement('span', { className: 'gm-hint' }, t('opt.organizeProvider')),
+                  React.createElement(
+                    'select',
+                    {
+                      className: 'gm-select',
+                      value: provider,
+                      disabled: busy,
+                      onChange: (e) => pickProvider(e.target.value),
+                    },
+                    React.createElement('option', { value: '' }, '—'),
+                    providers.map((p) => React.createElement('option', { value: p.id, key: p.id }, p.name || p.id)),
+                  ),
+                ),
+                React.createElement(
+                  'div',
+                  { className: 'gm-optrow gm-optrowTop' },
+                  React.createElement('span', { className: 'gm-hint' }, t('opt.modelPick')),
+                  React.createElement(
+                    'select',
+                    {
+                      className: 'gm-select',
+                      value: model,
+                      disabled: busy || provider === '',
+                      onChange: (e) => {
+                        if (busy) return
+                        write('organizeModel', e.target.value)
+                      },
+                    },
+                    React.createElement('option', { value: '' }, '—'),
+                    models.map((m) => React.createElement('option', { value: m.id, key: m.id }, m.name || m.id)),
+                  ),
+                ),
+              ),
+        )
+      }
+
       // 整理后 raw 去向:三选一单选。默认归档。
       const disposition = ed.organizedRawDisposition
       const choices = ['archive', 'keep', 'delete']
@@ -1410,8 +1640,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
         number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
         dispositionBlock,
-        text('organizeModel', t('opt.organizeModel'), t('opt.organizeModelHint')),
-        text('organizeProvider', t('opt.organizeProvider'), t('opt.organizeProviderHint')),
+        modelPicker(),
 
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
         note ? React.createElement('div', { className: 'gm-ok' }, note) : null,
