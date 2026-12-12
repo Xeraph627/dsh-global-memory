@@ -287,3 +287,84 @@ test('WriteLimiter 按回合计配额', () => {
   lim.clear()
   assert.equal(lim.counts.size, 0)
 })
+
+test('WriteLimiter setMax 改上限但不忘掉本回合已用额度', () => {
+  const lim = new WriteLimiter(3)
+  assert.equal(lim.take('s1#1'), true)
+  assert.equal(lim.take('s1#1'), true)
+  // 调到 2:本回合已用 2,再拿就该被拒
+  lim.setMax(2)
+  assert.equal(lim.take('s1#1'), false)
+  // 调大回去,额度跟着放开
+  lim.setMax(4)
+  assert.equal(lim.take('s1#1'), true)
+  assert.equal(lim.take('s1#1'), true)
+  assert.equal(lim.take('s1#1'), false)
+})
+
+test('disposeRawAfterOrganize: archive 把流水收进归档,raw 清空', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+  await store.write({ text: '流水二' })
+  assert.equal(store.raw.size, 2)
+
+  const r = await store.disposeRawAfterOrganize('archive')
+  assert.deepEqual(r, { ok: true, disposition: 'archive', moved: 2, kept: 0 })
+  assert.equal(store.raw.size, 0, 'raw 要清空')
+  assert.equal(store.archive.size, 2, '两条都进了归档')
+
+  // 归档里能认出是整理时收起来的
+  const archived = [...store.archive.entries()].map(([, v]) => v)
+  assert.ok(archived.every((e) => e.archivedBy === 'organize'), '要打来源标记')
+  assert.ok(archived.some((e) => e.text === '流水一'), '正文要原样保留')
+})
+
+test('disposeRawAfterOrganize: keep 一条不动', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+  await store.write({ text: '流水二' })
+
+  const r = await store.disposeRawAfterOrganize('keep')
+  assert.deepEqual(r, { ok: true, disposition: 'keep', moved: 0, kept: 2 })
+  assert.equal(store.raw.size, 2, 'keep 不该动 raw')
+  assert.equal(store.archive.size, 0)
+})
+
+test('disposeRawAfterOrganize: delete 真删,不进归档', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+  await store.write({ text: '流水二' })
+
+  const r = await store.disposeRawAfterOrganize('delete')
+  assert.deepEqual(r, { ok: true, disposition: 'delete', moved: 2, kept: 0 })
+  assert.equal(store.raw.size, 0, 'raw 要清空')
+  assert.equal(store.archive.size, 0, 'delete 不该往归档里塞东西')
+})
+
+test('disposeRawAfterOrganize: 认不出的值当 keep,不误删', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+
+  // 手滑写错、或者以后加了新值但运行时是旧版 —— 一律当 keep。
+  // 宁可留下也不误删:删除是不可恢复的。
+  const r = await store.disposeRawAfterOrganize('nonsense')
+  assert.equal(r.disposition, 'keep')
+  assert.equal(store.raw.size, 1, '认不出的值必须当 keep,不能删')
+})
+
+test('disposeRawAfterOrganize: 空 raw 不报错', async () => {
+  const { store } = makeStore()
+  const r = await store.disposeRawAfterOrganize('archive')
+  assert.deepEqual(r, { ok: true, disposition: 'archive', moved: 0, kept: 0 })
+})
+
+test('disposeRawAfterOrganize 只动 raw,不碰 organized', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+  await store.write({ text: '正式一', into: 'organized' })
+
+  await store.disposeRawAfterOrganize('delete')
+  assert.equal(store.raw.size, 0)
+  assert.equal(store.organized.size, 1, '正式条目不受影响')
+  assert.equal(store.listOrganized()[0].text, '正式一')
+})

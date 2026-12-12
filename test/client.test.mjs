@@ -164,9 +164,35 @@ function makeReact(log) {
   return React
 }
 
+/**
+ * `/settings/read` 的标准应答。
+ *
+ * 设置页一打开就会拉一次选项,所以每个渲染设置页的测试都会遇到这个请求。
+ * 统一给一份形状正确的应答,免得测试桩返回空对象让界面渲染成半截。
+ * @param {object} [overrides] 覆盖 editable 里的字段
+ */
+function settingsReadResponse(overrides = {}) {
+  return jsonResponse(200, {
+    ok: true,
+    ns: 'global-memory',
+    revision: 0,
+    editable: {
+      autoMemory: false,
+      hintEnabled: false,
+      injectBudgetChars: 4000,
+      maxWritesPerTurn: 3,
+      organizedRawDisposition: 'archive',
+      organizeModel: '',
+      organizeProvider: '',
+      ...overrides,
+    },
+    locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+    nextSessionOnly: ['injectBudgetChars'],
+  })
+}
+
 /** 从渲染树里按条件找节点。 */
-function find(node, pred, acc = []) {
-  if (!node) return acc
+function find(node, pred, acc = []) {  if (!node) return acc
   if (Array.isArray(node)) {
     for (const n of node) find(n, pred, acc)
     return acc
@@ -625,6 +651,154 @@ test('侧边栏主面板:同一个面板挂到 main 槽,单层自己滚动', asy
   assert.equal(glyph.props['aria-hidden'], 'true', '图标是装饰,不该被读屏念')
 })
 
+test('选项:读出配置并渲染开关,安全项只显示不给改', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse({ autoMemory: true })
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const text = textOf(tree)
+  assert.ok(text.includes('选项'), '要有选项区标题')
+  assert.ok(text.includes('让模型自己判断该记什么'), '要有自动记忆开关')
+
+  // 自动记忆读出来是 true,勾选框该是勾上的
+  const auto = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  assert.equal(auto.props.checked, true, '要反映当前配置')
+
+  // 安全项:露名字和文件路径,但**没有**对应的可改控件
+  assert.ok(text.includes('只能在配置文件里改'), '要有只读区标题')
+  assert.ok(text.includes('cordis.patch.yml'), '要给出文件路径')
+  assert.ok(text.includes('allowLanAccess'), '要给出配置项名称')
+  const lanToggles = find(
+    tree,
+    (n) => n.type === 'input' && String(n.props.checked) !== 'undefined' && n.props['data-key'] === 'allowLanAccess',
+  )
+  assert.equal(lanToggles.length, 0, '安全项不该有可改控件')
+
+  // 注入预算标注「下个会话生效」
+  assert.ok(text.includes('下个会话生效'), '注入类选项要标注生效时机')
+})
+
+test('选项:改开关立刻提交,只发白名单字段', async () => {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      seen.push({ url, init })
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        return jsonResponse(200, {
+          ok: true,
+          refreshed: true,
+          editable: {
+            autoMemory: true,
+            hintEnabled: false,
+            injectBudgetChars: 4000,
+            maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive',
+            organizeModel: '',
+            organizeProvider: '',
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const tree = React.render(section.Component({ close() {} }))
+  const auto = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  await auto.props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  const write = seen.find((s) => s.url.includes('/settings/write'))
+  assert.ok(write, '要发出写请求')
+  const payload = JSON.parse(write.init.body)
+  assert.deepEqual(Object.keys(payload.patch), ['autoMemory'], '只发改动的那个字段')
+  assert.equal(payload.patch.autoMemory, true)
+
+  // 保存成功要给反馈
+  const after = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(after.includes('已保存'), '要告诉用户存好了')
+})
+
+test('选项:整理后 raw 去向是三选一单选,默认归档,选删除会警告', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const radios = find(tree, (n) => n.type === 'input' && n.props.type === 'radio')
+  assert.equal(radios.length, 3, '三个去向各一个单选')
+  // 默认归档
+  assert.equal(radios[0].props.checked, true, '默认该是归档')
+
+  const text = textOf(tree)
+  assert.ok(text.includes('收进归档'), '要有归档选项')
+  assert.ok(text.includes('原样保留'), '要有保留选项')
+  assert.ok(text.includes('直接删除'), '要有删除选项')
+  // 默认不是 delete,所以不该有警告
+  assert.ok(!text.includes('删除不可恢复'), '没选删除时不该吓人')
+})
+
+test('选项:选中删除时给出不可恢复的警告', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse({ organizedRawDisposition: 'delete' })
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('删除不可恢复'), '选删除要明确警告')
+})
+
+test('选项:读失败给可读错误,不白屏', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return jsonResponse(500, { ok: false, error: '磁盘满了' })
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('读取选项失败'), '选项读失败也要说人话')
+  // 页面其余部分照常渲染,不能因为选项挂了就白屏
+  assert.ok(text.includes('AI 整理'), '其他块要继续渲染')
+})
+
 test('接口返回非 JSON 时给出能定位的错,而不是 undefined', async () => {  const { mod, log, React } = loadBundle({
     fetchImpl: async () => ({
       ok: true,
@@ -903,6 +1077,7 @@ test('导入:给定的文件路径会原样上送', async () => {
       if (url.includes('/import/preview')) {
         return jsonResponse(200, { ok: true, format: 'json', dropped: 0, entries: [{ text: 'A', category: 'other' }] })
       }
+      if (url.includes('/settings/read')) return settingsReadResponse()
       return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
     },
   })
@@ -914,7 +1089,8 @@ test('导入:给定的文件路径会原样上送', async () => {
   await new Promise((r) => setTimeout(r, 10))
 
   let tree = React.render(section.Component({ close() {} }))
-  const input = find(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  // 选项界面里也有 text 输入框,所以按 placeholder 认路径框,别按顺序取
+  const input = find(tree, (n) => n.type === 'input' && n.props.name === 'gm-import-path')[0]
   assert.ok(input, '要有文件路径输入框')
   input.props.onChange({ target: { value: 'C:\\backup\\old.json' } })
   await new Promise((r) => setTimeout(r, 0))
@@ -934,6 +1110,7 @@ test('导入:文件找不到了要说人话', async () => {
       if (url.includes('/import/preview')) {
         return jsonResponse(400, { ok: false, error: 'file-not-found' })
       }
+      if (url.includes('/settings/read')) return settingsReadResponse()
       return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
     },
   })
@@ -945,7 +1122,7 @@ test('导入:文件找不到了要说人话', async () => {
   await new Promise((r) => setTimeout(r, 10))
 
   let tree = React.render(section.Component({ close() {} }))
-  const input = find(tree, (n) => n.type === 'input' && n.props.type === 'text')[0]
+  const input = find(tree, (n) => n.type === 'input' && n.props.name === 'gm-import-path')[0]
   input.props.onChange({ target: { value: 'C:\\nope.json' } })
   await new Promise((r) => setTimeout(r, 0))
 

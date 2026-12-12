@@ -46,6 +46,15 @@ export class WriteLimiter {
   }
 
   /**
+   * 改每回合上限。设置页可以在运行时调,不用重建 limiter ——
+   * 重建会把当前回合已用掉的额度一起忘掉,模型就能超发。
+   * @param {number} max 新上限
+   */
+  setMax(max) {
+    this.max = Math.max(1, Number(max) || 3)
+  }
+
+  /**
    * 尝试占用一个写入名额。
    * @param {string} turnKey 回合标识,一般用 `${sessionId}#${turn}`
    * @returns {boolean} 还有名额返回 true 并 +1
@@ -399,6 +408,44 @@ export class MemoryStore {
 
     await global.set({ ...state, lastOrganizedAt: now, organizationGenerations: generations })
     return { ok: true, written: prepared.length, generationId }
+  }
+
+  /**
+   * 整理之后处置 raw 流水。
+   *
+   * 为什么需要这个:整理只读 raw 当素材,读完不消费,于是下次整理会把
+   * 同一批流水再喂一遍,模型反复加工已经整理过的内容,越整越啰嗦。
+   *
+   * 三种去向:
+   * - `keep`   不动。适合「流水还想留着当证据」的人。
+   * - `archive` 挪进 archive。默认值 —— 素材收起来但不丢,随时能翻回来。
+   * - `delete`  真删。**不可恢复**,只给明确知道自己在干什么的人。
+   *
+   * 注意这只影响 raw,不碰 organized;回退(rollbackTo)只回滚 organized,
+   * 所以归档/删除 raw 不会让回退失效 —— 但删掉的那些流水确实回不来。
+   *
+   * @param {'keep'|'archive'|'delete'} disposition 去向
+   * @returns {Promise<{ ok: boolean, disposition: string, moved: number, kept: number }>}
+   */
+  async disposeRawAfterOrganize(disposition) {
+    const rows = this.listRaw()
+    const mode = disposition === 'archive' || disposition === 'delete' ? disposition : 'keep'
+    if (mode === 'keep' || rows.length === 0) {
+      return { ok: true, disposition: mode, moved: 0, kept: rows.length }
+    }
+
+    const now = this.now()
+    if (mode === 'archive') {
+      for (const row of rows) {
+        // 打上来源标记,方便以后认出「这批是整理时收起来的」
+        await this.archive.put(row.id, { ...row, updatedAt: now, archivedBy: 'organize' })
+      }
+    }
+    // delete 和 archive 都要把 raw 清空;moved 报的是「处理掉了几条」,
+    // 两种去向都算 —— 调用方要能知道这次动了几条。
+    const keys = rows.map((row) => row.id)
+    if (keys.length > 0) await this.raw.deleteMany(keys)
+    return { ok: true, disposition: mode, moved: rows.length, kept: 0 }
   }
 
   /**

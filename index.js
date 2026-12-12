@@ -99,6 +99,12 @@ export const Config = z.object({
     .string()
     .default('')
     .description('AI 整理的 provider。留空 = 跟随宿主当前默认。一般只需填 organizeModel。'),
+  organizedRawDisposition: z
+    .union(['archive', 'keep', 'delete'])
+    .default('archive')
+    .description(
+      'AI 整理成功之后,那些已被整理进正式条目的「待整理」流水怎么处理。archive = 收进归档(可找回,默认);keep = 原样保留;delete = 删除(不可恢复)。',
+    ),
 })
 
 /**
@@ -116,12 +122,17 @@ function sessionIdOf(session) {
 }
 
 /**
- * 插件主体。
- * @param {any} ctx 插件上下文
+ * 从宿主配置对象里读出本插件认识的字段。
+ *
+ * 单独抽出来是因为配置**可以在运行时改**(设置页的选项界面走
+ * `settings.mutate`),改完要让运行时立刻看到新值。所以别把它内联在
+ * apply 里读一次就完事 —— 那样界面改了、行为不变,用户会以为没生效。
+ *
  * @param {any} config 已校验的配置
+ * @returns {object} 归一化后的配置
  */
-export function apply(ctx, config) {
-  const cfg = {
+function readConfig(config) {
+  return {
     autoMemory: config?.autoMemory === true,
     injectBudgetChars: Math.max(200, Number(config?.injectBudgetChars) || 4000),
     maxWritesPerTurn: Math.max(1, Number(config?.maxWritesPerTurn) || DEFAULT_MAX_WRITES_PER_TURN),
@@ -129,8 +140,45 @@ export function apply(ctx, config) {
     allowLanAccess: config?.allowLanAccess === true,
     organizeModel: typeof config?.organizeModel === 'string' ? config.organizeModel.trim() : '',
     organizeProvider: typeof config?.organizeProvider === 'string' ? config.organizeProvider.trim() : '',
+    // 整理之后 raw 流水去哪:keep(保留) / archive(归档) / delete(删除)。
+    // 默认归档 —— 保留会让下次整理把已整理过的流水再喂一遍,越整越啰嗦。
+    organizedRawDisposition:
+      config?.organizedRawDisposition === 'keep' || config?.organizedRawDisposition === 'delete'
+        ? config.organizedRawDisposition
+        : 'archive',
   }
+}
+
+/**
+ * 插件主体。
+ * @param {any} ctx 插件上下文
+ * @param {any} config 已校验的配置
+ */
+export function apply(ctx, config) {
+  // 用可刷新的容器:界面改配置后,refreshConfig() 把新值写回同一个对象,
+  // 所有读 `cfg.xxx` 的地方自动拿到新值,不必重启插件。
+  const cfg = readConfig(config)
   const logger = ctx.logger ?? console
+
+  /**
+   * 重新从宿主读一次配置。读不到就保留旧值 —— 界面改配置失败不该让
+   * 运行时退回默认值。
+   * @returns {boolean} 是否读到了新配置
+   */
+  function refreshConfig() {
+    try {
+      const settings = ctx.get('settings')
+      if (settings === undefined || settings === null) return false
+      const rows = settings.describe({ redactSecrets: true })
+      const mine = Array.isArray(rows) ? rows.find((row) => String(row?.ns) === name) : undefined
+      if (mine === undefined || mine.value === undefined) return false
+      Object.assign(cfg, readConfig(mine.value))
+      return true
+    } catch (error) {
+      logger.warn?.(`[${name}] 重新读取配置失败,沿用旧值`, error)
+      return false
+    }
+  }
 
   /** @type {MemoryStore|null} */
   let store = null
@@ -766,17 +814,142 @@ export function apply(ctx, config) {
           if (!result.ok) {
             return { status: 400, body: { ok: false, error: result.reason, detail: result.detail } }
           }
+
+          // 整理成功之后按用户设定处置 raw 流水。放在 replaceOrganized 成功之后:
+          // 整理都没成,流水当然要原样留着,不然素材白丢了。
+          //
+          // 这里用 refreshConfig() 而不是启动时的 cfg:用户可能刚在设置页改过
+          // 「整理后待整理条目去哪」,不重读就会按旧值走。
+          refreshConfig()
+          const disposed = await s.disposeRawAfterOrganize(cfg.organizedRawDisposition)
+
           return {
             body: {
               ok: true,
               written: result.written,
               generationId: result.generationId,
               restoredLocked: locked.restored,
+              rawDisposition: disposed,
               stats: s.stats(),
             },
           }
         }),
       `${name}: route/organize-apply`,
+    )
+
+    // --- 选项界面:读配置 / 改配置 ---
+    //
+    // 走宿主的 settings 服务而不是自己写文件:那是官方写配置的路径,
+    // 会正常触发 cordis 的重新加载,配置和 patch 文件也保持一致。
+    //
+    // 哪些能改、哪些只给路径,是刻意分开的:
+    // - 能改的:行为偏好(自动记忆、整理后 raw 去向、注入预算、提示开关)。
+    // - 只给路径:安全项 allowLanAccess。记忆库是隐私,界面里点一下就能
+    //   对局域网敞开,太容易误触。想开就去改文件,那一步本身就是确认。
+
+    /** 界面里能改的字段及其校验。 */
+    const EDITABLE = {
+      autoMemory: (v) => v === true,
+      hintEnabled: (v) => v === true,
+      injectBudgetChars: (v) => Math.max(200, Math.min(20000, Math.floor(Number(v) || 0) || 4000)),
+      maxWritesPerTurn: (v) => Math.max(1, Math.min(20, Math.floor(Number(v) || 0) || DEFAULT_MAX_WRITES_PER_TURN)),
+      organizedRawDisposition: (v) => (v === 'keep' || v === 'delete' ? v : 'archive'),
+      organizeModel: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
+      organizeProvider: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
+    }
+
+    ctx.effect(
+      () =>
+        route(webServer, '/settings/read', async () => {
+          // 先重读一次,保证界面显示的是文件里真正生效的值,
+          // 而不是插件启动那一刻的快照。
+          refreshConfig()
+          const settings = ctx.get('settings')
+          let revision
+          try {
+            const rows = settings?.describe?.({ redactSecrets: true })
+            const mine = Array.isArray(rows) ? rows.find((row) => String(row?.ns) === name) : undefined
+            revision = mine?.revision
+          } catch {
+            // describe 失败不影响读值:cfg 里已经是可用的配置
+          }
+          return {
+            body: {
+              ok: true,
+              ns: name,
+              // 可改项
+              editable: {
+                autoMemory: cfg.autoMemory,
+                hintEnabled: cfg.hintEnabled,
+                injectBudgetChars: cfg.injectBudgetChars,
+                maxWritesPerTurn: cfg.maxWritesPerTurn,
+                organizedRawDisposition: cfg.organizedRawDisposition,
+                organizeModel: cfg.organizeModel,
+                organizeProvider: cfg.organizeProvider,
+              },
+              revision,
+              // 只读项:界面只展示,不给改
+              locked: {
+                allowLanAccess: cfg.allowLanAccess,
+                configFile: 'cordis.patch.yml',
+                configKey: 'allowLanAccess',
+              },
+              // 哪些项要等下个会话才生效。注入是首轮冻结的,所以只有注入相关。
+              nextSessionOnly: ['injectBudgetChars'],
+            },
+          }
+        }),
+      `${name}: route/settings-read`,
+    )
+
+    ctx.effect(
+      () =>
+        route(webServer, '/settings/write', async (body) => {
+          const settings = ctx.get('settings')
+          if (settings === undefined || settings === null || typeof settings.mutate !== 'function') {
+            return { status: 503, body: { ok: false, error: 'settings-unavailable' } }
+          }
+
+          const patch = body && typeof body.patch === 'object' && body.patch !== null ? body.patch : {}
+          /** @type {Array<{ op: string, path: string[], value: unknown }>} */
+          const ops = []
+          for (const [key, raw] of Object.entries(patch)) {
+            const coerce = EDITABLE[key]
+            // 不在白名单里的字段一律忽略 —— 别让前端顺手把 allowLanAccess 改了
+            if (coerce === undefined) continue
+            ops.push({ op: 'set', path: [key], value: coerce(raw) })
+          }
+          if (ops.length === 0) return { status: 400, body: { ok: false, error: 'nothing-to-write' } }
+
+          try {
+            await settings.mutate(name, ops, typeof body?.revision === 'number' ? body.revision : undefined)
+          } catch (error) {
+            // 版本冲突(别人同时改了配置)要能认出来,别糊成一句「保存失败」
+            const message = error instanceof Error ? error.message : String(error)
+            return { status: 409, body: { ok: false, error: 'write-failed', message } }
+          }
+
+          // 改完立刻让运行时看到新值,不然界面显示已保存、行为却没变。
+          const refreshed = refreshConfig()
+          limiter.setMax(cfg.maxWritesPerTurn)
+
+          return {
+            body: {
+              ok: true,
+              refreshed,
+              editable: {
+                autoMemory: cfg.autoMemory,
+                hintEnabled: cfg.hintEnabled,
+                injectBudgetChars: cfg.injectBudgetChars,
+                maxWritesPerTurn: cfg.maxWritesPerTurn,
+                organizedRawDisposition: cfg.organizedRawDisposition,
+                organizeModel: cfg.organizeModel,
+                organizeProvider: cfg.organizeProvider,
+              },
+            },
+          }
+        }),
+      `${name}: route/settings-write`,
     )
 
     // --- 回滚到某一代整理结果 ---

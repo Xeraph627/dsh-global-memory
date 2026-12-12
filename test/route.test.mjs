@@ -41,12 +41,38 @@ function makeRes() {
 }
 
 /** 造一个够用的假 ctx,返回捕获到的路由表。 */
-async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm, selection, noWebServer = false } = {}) {
+async function boot({
+  allowLanAccess = false,
+  surfaceEvents = [],
+  remember,
+  llm,
+  selection,
+  noWebServer = false,
+  noSettings = false,
+  failMutate = false,
+  settingsValue: initialSettings,
+  config: extraConfig,
+} = {}) {
   const routes = new Map()
   const tools = new Map()
   const tables = {}
   /** 模型被调用的次数与最后一次请求,给「只读不写」的断言用 */
   const llmCalls = []
+  /** 假 settings 服务当前的配置值与版本号,describe/mutate 共用 */
+  let settingsValue = {
+    autoMemory: false,
+    injectBudgetChars: 4000,
+    maxWritesPerTurn: 3,
+    hintEnabled: false,
+    allowLanAccess,
+    organizeModel: '',
+    organizeProvider: '',
+    organizedRawDisposition: 'archive',
+    ...initialSettings,
+  }
+  let settingsRevision = 0
+  /** 记下每次 mutate 的入参,给「只发白名单字段」的断言用 */
+  const mutateCalls = []
 
   const makeKvTable = () => {
     const map = new Map()
@@ -115,6 +141,26 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm,
         if (selection === undefined) return undefined
         return { currentSelection: () => selection }
       }
+      if (key === 'settings') {
+        if (noSettings) return undefined
+        return {
+          /** 描述当前命名空间。读的是 settingsValue,写会改它 —— 和真宿主一样往返。 */
+          describe() {
+            return [
+              { ns: 'other-plugin', value: { whatever: 1 }, revision: 0 },
+              { ns: 'global-memory', value: { ...settingsValue }, revision: settingsRevision },
+            ]
+          },
+          async mutate(ns, ops, expectedRevision) {
+            mutateCalls.push({ ns, ops, expectedRevision })
+            if (failMutate) throw new Error('版本冲突')
+            for (const op of ops) {
+              if (op.op === 'set' && Array.isArray(op.path)) settingsValue[op.path[0]] = op.value
+            }
+            settingsRevision += 1
+          },
+        }
+      }
       return undefined
     },
     tools: {
@@ -149,8 +195,17 @@ async function boot({ allowLanAccess = false, surfaceEvents = [], remember, llm,
   }
 
   const mod = await import('../index.js')
-  mod.apply(ctx, { allowLanAccess })
-  return { routes, tools, llmCalls }
+  // settingsValue 代表「配置文件里当前的值」,启动配置要和它一致 ——
+  // 否则模拟出来的场景是「文件里是 A、插件启动时读到 B」,那不真实。
+  mod.apply(ctx, { allowLanAccess, ...settingsValue, ...extraConfig })
+  return {
+    routes,
+    tools,
+    llmCalls,
+    mutateCalls,
+    /** 当前假 settings 里的值,断言写完之后用 */
+    settingsOf: () => ({ ...settingsValue }),
+  }
 }
 
 /** 打一次接口。`path` 可以带查询串,查路由表时只看 pathname。 */
@@ -468,7 +523,187 @@ test('有 webServer 时全部界面路由都挂上', async () => {
     '/organize/rollback',
     '/import/preview',
     '/import/apply',
+    '/settings/read',
+    '/settings/write',
   ]) {
     assert.ok(routes.has('/dsh-global-memory-api' + suffix), `缺路由 ${suffix}`)
   }
+})
+
+// ---------- 选项界面:读配置 / 写配置 ----------
+
+test('/settings/read 读出可改项和只读的安全项', async () => {
+  const { routes } = await boot({ allowLanAccess: true, settingsValue: { autoMemory: true } })
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.ns, 'global-memory')
+  assert.equal(body.editable.autoMemory, true, '要读出当前值')
+  assert.equal(body.editable.organizedRawDisposition, 'archive', '默认归档')
+  // 安全项:给出值、文件名和键名,但不提供修改入口
+  assert.equal(body.locked.allowLanAccess, true)
+  assert.equal(body.locked.configKey, 'allowLanAccess')
+  assert.match(body.locked.configFile, /cordis\.patch\.yml$/)
+  // 注入类要标注生效时机
+  assert.ok(body.nextSessionOnly.includes('injectBudgetChars'), '注入预算要标「下个会话」')
+})
+
+test('/settings/write 只写白名单字段,allowLanAccess 被忽略', async () => {
+  const { routes, mutateCalls } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { autoMemory: true, allowLanAccess: true, 不存在的字段: 1 } },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.editable.autoMemory, true, '改完要回填新值')
+
+  assert.equal(mutateCalls.length, 1)
+  const ops = mutateCalls[0].ops
+  assert.equal(mutateCalls[0].ns, 'global-memory', '要写自己的命名空间')
+  assert.deepEqual(ops.map((op) => op.path[0]), ['autoMemory'], '白名单外的字段必须被丢掉')
+})
+
+test('/settings/write 会做值域归一:越界数字拉回边界,乱填的枚举回默认', async () => {
+  const { routes, mutateCalls } = await boot()
+  await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: {
+      patch: {
+        injectBudgetChars: 999999,
+        maxWritesPerTurn: 0,
+        organizedRawDisposition: 'nonsense',
+      },
+    },
+  })
+  const ops = mutateCalls[0].ops
+  const byKey = Object.fromEntries(ops.map((op) => [op.path[0], op.value]))
+  assert.equal(byKey.injectBudgetChars, 20000, '上限要夹住')
+  assert.equal(byKey.maxWritesPerTurn, 3, '0 当没填,回默认 3')
+  assert.equal(byKey.organizedRawDisposition, 'archive', '认不出的枚举回默认归档')
+})
+
+test('/settings/write 空 patch 时拒绝,不发空 ops', async () => {
+  const { routes, mutateCalls } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: {} },
+  })
+  assert.equal(out.status, 400)
+  assert.equal(JSON.parse(out.text).error, 'nothing-to-write')
+  assert.equal(mutateCalls.length, 0, '不该发空 ops')
+})
+
+test('/settings/write 在宿主没有 settings 服务时给 503,不崩', async () => {
+  const { routes } = await boot({ noSettings: true })
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { autoMemory: true } },
+  })
+  assert.equal(out.status, 503)
+  assert.equal(JSON.parse(out.text).error, 'settings-unavailable')
+})
+
+test('/settings/write 写失败时回 409 并带上原因', async () => {
+  const { routes } = await boot({ failMutate: true })
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { autoMemory: true } },
+  })
+  assert.equal(out.status, 409)
+  const body = JSON.parse(out.text)
+  assert.equal(body.error, 'write-failed')
+  assert.match(body.message, /版本冲突/)
+})
+
+test('/settings/write 改完 maxWritesPerTurn 会立刻影响写入额度', async () => {
+  // 配置改了但运行时还用旧值,是这类界面最容易出的 bug:界面显示已保存,
+  // 行为却没变。这里直接验额度。
+  const { routes, tools } = await boot({ settingsValue: { maxWritesPerTurn: 1 } })
+  const tool = tools.get('memory_write')
+  const write = (text) => tool.execute({ text, category: 'fact' }, { sessionId: 's1', turn: 1 })
+
+  // 初始上限 1:第一条成功,第二条被挡
+  assert.equal((await write('第一条')).ok, true)
+  assert.equal((await write('第二条')).ok, false)
+
+  // 界面上把上限调到 5
+  await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { maxWritesPerTurn: 5 } },
+  })
+
+  // 新上限立刻生效
+  assert.equal((await write('第三条')).ok, true, '改完上限要立刻生效')
+})
+
+test('/organize/apply 成功后按配置处置 raw:默认归档', async () => {
+  const { routes } = await boot({ settingsValue: { organizedRawDisposition: 'archive' } })
+  // 先塞两条流水
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '流水一', sessionId: 's1', messageId: 'm1' },
+  })
+  // 「记住」是进 organized 的,所以直接用 import 往 raw 塞更贴近真实场景
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水二', category: 'fact' }] },
+  })
+
+  const before = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.ok(before.rows.length > 0, '整理前该有流水')
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '整理后的正式条目', category: 'fact' }] },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.rawDisposition.disposition, 'archive', '默认该归档')
+  assert.ok(body.rawDisposition.moved > 0, '要报出处理了几条')
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(after.rows.length, 0, '归档后 raw 该空了')
+
+  const archived = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=archive')).text)
+  assert.ok(archived.rows.length > 0, '流水要进归档')
+})
+
+test('/organize/apply 配置成 keep 时不动 raw', async () => {
+  const { routes } = await boot({ settingsValue: { organizedRawDisposition: 'keep' } })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水一', category: 'fact' }] },
+  })
+  const before = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '正式条目', category: 'fact' }] },
+  })
+  assert.equal(JSON.parse(out.text).rawDisposition.disposition, 'keep')
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(after.rows.length, before.rows.length, 'keep 不该动 raw')
+})
+
+test('/organize/apply 失败时绝不处置 raw', async () => {
+  // 整理都没成,素材当然要原样留着 —— 不然用户既没得到正式条目,流水也没了。
+  const { routes } = await boot({ settingsValue: { organizedRawDisposition: 'delete' } })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水一', category: 'fact' }] },
+  })
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: 'x'.repeat(5000), category: 'fact' }] }, // 超长,整体拒绝
+  })
+  assert.equal(out.status, 400)
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(after.rows.length, 1, '整理失败时 raw 必须原样保留')
 })

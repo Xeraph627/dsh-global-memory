@@ -127,6 +127,23 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-page .gm-panel{max-width:1080px;margin:0 auto;box-sizing:border-box}',
       // 面板页里空间够,搜索框可以放宽;设置页那种窄容器才需要挤
       '.gm-page .gm-search{flex:1 1 320px}',
+      // 选项界面
+      '.gm-opt{display:flex;flex-direction:column;gap:10px}',
+      '.gm-optitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-optrow{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.6}',
+      '.gm-optrow input[type=checkbox]{margin-top:3px;flex:none}',
+      '.gm-optrowTop{flex-direction:column;gap:4px}',
+      '.gm-opttext{display:flex;flex-direction:column;gap:2px;min-width:0}',
+      '.gm-optlabel{display:flex;gap:6px;align-items:center;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-num{width:110px;font:inherit;font-size:12px;padding:3px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      '.gm-optinput{max-width:320px}',
+      '.gm-choices{display:flex;flex-direction:column;gap:4px}',
+      '.gm-choice{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;padding:2px 0}',
+      '.gm-choice.on{color:var(--dsw-alias-brand-primary);font-weight:600}',
+      '.gm-warn{margin-top:2px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-error, #d9534f)}',
+      '.gm-ok{margin-top:2px;font-size:12px;color:var(--dsw-alias-brand-primary)}',
+      '.gm-locked{margin-top:4px;display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px dashed var(--dsw-alias-border-l1);border-radius:8px}',
+      '.gm-codepath{font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:2px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);align-self:flex-start}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -274,6 +291,37 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'group.count': '{n} 条',
         'group.lockedCount': '{n} 条锁定',
         'panel.empty.filtered': '这一层还没有条目。',
+
+        'opt.title': '选项',
+        'opt.desc': '这些开关只影响本插件的行为,改完立即生效(标注了「下个会话」的除外)。',
+        'opt.autoMemory': '让模型自己判断该记什么',
+        'opt.autoMemoryHint': '开着时模型可以主动调用记忆工具写入「待整理」。关着时只有你点「记住」才会写入。',
+        'opt.hintEnabled': '中途写入时提醒模型',
+        'opt.hintEnabledHint': '会话进行中新记忆产生时,下一步之前补一条只报条数的短提示。关掉则完全静默。',
+        'opt.injectBudgetChars': '注入系统的记忆字数上限',
+        'opt.injectBudgetCharsHint': '超出部分按分类整块裁掉。调大会多占上下文。',
+        'opt.maxWritesPerTurn': '每回合最多写入条数',
+        'opt.maxWritesPerTurnHint': '防止模型一次刷太多。',
+        'opt.rawDisposition': '整理后「待整理」条目去哪',
+        'opt.rawDispositionHint': 'AI 整理成功后,那些已被整理进正式条目的流水怎么处理。',
+        'opt.raw.archive': '收进归档(可找回)',
+        'opt.raw.keep': '原样保留',
+        'opt.raw.delete': '直接删除(不可恢复)',
+        'opt.raw.deleteWarn': '删除不可恢复。归档能找回,除非你确定不要了,否则别选这个。',
+        'opt.organizeModel': 'AI 整理用哪个模型',
+        'opt.organizeModelHint': '留空 = 跟随你当前会话的默认模型。',
+        'opt.organizeProvider': 'Provider',
+        'opt.organizeProviderHint': '一般只需填模型名。留空 = 跟随宿主默认。',
+        'opt.lockedTitle': '只能在配置文件里改',
+        'opt.lockedDesc': '安全相关项不放在界面里,免得手滑把记忆库对局域网敞开。要改请编辑文件:',
+        'opt.nextSession': '下个会话生效',
+        'opt.save': '保存',
+        'opt.saving': '保存中…',
+        'opt.saved': '已保存',
+        'opt.reload': '重新读取',
+        'opt.errLoad': '读取选项失败:{msg}',
+        'opt.errSave': '保存失败:{msg}',
+        'opt.unavailable': '宿主没有提供设置服务,这项暂时改不了。',
       },
       en: {
         'action.remember': 'Remember',
@@ -382,6 +430,37 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'group.count': '{n}',
         'group.lockedCount': '{n} locked',
         'panel.empty.filtered': 'No entries in this layer yet.',
+
+        'opt.title': 'Options',
+        'opt.desc': 'These only affect this plugin. Changes apply immediately unless marked "next session".',
+        'opt.autoMemory': 'Let the model decide what to remember',
+        'opt.autoMemoryHint': 'When on, the model may call the memory tools on its own. When off, only your "Remember" click writes anything.',
+        'opt.hintEnabled': 'Nudge the model after mid-session writes',
+        'opt.hintEnabledHint': 'Adds a short count-only hint before the next step. Off means completely silent.',
+        'opt.injectBudgetChars': 'Memory characters injected into the system prompt',
+        'opt.injectBudgetCharsHint': 'Overflow is trimmed by whole category. Larger values cost more context.',
+        'opt.maxWritesPerTurn': 'Max writes per turn',
+        'opt.maxWritesPerTurnHint': 'Keeps the model from flooding the store in one turn.',
+        'opt.rawDisposition': 'Where organized raw entries go',
+        'opt.rawDispositionHint': 'After a successful AI organize, what happens to the raw entries that were folded into organized memory.',
+        'opt.raw.archive': 'Move to archive (recoverable)',
+        'opt.raw.keep': 'Keep as is',
+        'opt.raw.delete': 'Delete (not recoverable)',
+        'opt.raw.deleteWarn': 'Deletion is permanent. Archive can be recovered; do not pick this unless you are sure.',
+        'opt.organizeModel': 'Model used for AI organize',
+        'opt.organizeModelHint': 'Empty = follow your current session default.',
+        'opt.organizeProvider': 'Provider',
+        'opt.organizeProviderHint': 'Usually only the model name is needed. Empty = host default.',
+        'opt.lockedTitle': 'Configurable in the config file only',
+        'opt.lockedDesc': 'Security-related settings stay out of this UI so a stray click cannot expose the memory store to the LAN. To change, edit:',
+        'opt.nextSession': 'next session',
+        'opt.save': 'Save',
+        'opt.saving': 'Saving…',
+        'opt.saved': 'Saved',
+        'opt.reload': 'Reload',
+        'opt.errLoad': 'Could not read options: {msg}',
+        'opt.errSave': 'Save failed: {msg}',
+        'opt.unavailable': 'The host exposes no settings service, so this cannot be changed right now.',
       },
     }
 
@@ -954,6 +1033,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             React.createElement('input', {
               className: 'gm-input',
               type: 'text',
+              // 稳定的标识:选项界面里也有 text 输入框,测试和脚本要靠它认出这个
+              name: 'gm-import-path',
               value: path,
               placeholder: t('imp.pathPlaceholder'),
               onChange: (e) => setPath(e.target.value),
@@ -1117,6 +1198,242 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         ),
         React.createElement(MemoryPanel, { t }),
       )
+
+    /**
+     * 选项界面:把插件的行为开关交到用户手里。
+     *
+     * 两处刻意的设计:
+     * 1. **只有白名单字段能改。** 前端把 patch 发上去,后端按 EDITABLE 过滤,
+     *    不在名单里的键直接丢掉。这样即使有人改前端也动不了 allowLanAccess。
+     * 2. **安全项只显示不给改。** allowLanAccess 在这儿只露个名字和文件路径,
+     *    想开得去改文件 —— 那一步本身就是一次确认。
+     *
+     * 保存是「改完立刻提交」而不是整页 Save:每个开关独立生效,用户不用
+     * 担心改了 A 忘了保存、顺手把 B 也带进去。
+     *
+     * @param {{ t: Function }} props 文案
+     * @returns {object} 选项块
+     */
+    const OptionsBlock = ({ t }) => {
+      const [state, setState] = React.useState(null)
+      const [err, setErr] = React.useState('')
+      const [busy, setBusy] = React.useState(false)
+      const [note, setNote] = React.useState('')
+
+      const load = React.useCallback(async () => {
+        setErr('')
+        try {
+          const out = await api('/settings/read')
+          if (out && out.ok) setState(out)
+          else setErr(t('opt.errLoad', { msg: (out && out.error) || '' }))
+        } catch (error) {
+          setErr(t('opt.errLoad', { msg: (error && error.message) || '' }))
+        }
+      }, [t])
+
+      React.useEffect(() => {
+        load()
+      }, [load])
+
+      /**
+       * 提交一处改动。成功就用地回填的状态刷新界面,失败保留原值并报错。
+       * @param {string} key 字段名
+       * @param {unknown} value 新值
+       */
+      const write = async (key, value) => {
+        if (busy) return
+        setBusy(true)
+        setErr('')
+        setNote('')
+        try {
+          const out = await api('/settings/write', { patch: { [key]: value }, revision: state && state.revision })
+          if (out && out.ok) {
+            setState((prev) => (prev === null ? prev : { ...prev, editable: out.editable }))
+            setNote(t('opt.saved'))
+          } else {
+            setErr(t('opt.errSave', { msg: (out && (out.message || out.error)) || '' }))
+          }
+        } catch (error) {
+          setErr(t('opt.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      if (state === null) {
+        return React.createElement(
+          'div',
+          { className: 'gm-opt' },
+          React.createElement('div', { className: 'gm-optitle' }, t('opt.title')),
+          err
+            ? React.createElement('div', { className: 'gm-err' }, err)
+            : React.createElement('div', { className: 'gm-hint' }, t('panel.loading')),
+        )
+      }
+
+      const ed = state.editable || {}
+      const locked = state.locked || {}
+      const nextOnly = Array.isArray(state.nextSessionOnly) ? state.nextSessionOnly : []
+
+      /** 一行「开关」。 */
+      const toggle = (key, label, hint) =>
+        React.createElement(
+          'label',
+          { className: 'gm-optrow', key },
+          React.createElement('input', {
+            type: 'checkbox',
+            checked: ed[key] === true,
+            disabled: busy,
+            onChange: (e) => write(key, e.target.checked),
+          }),
+          React.createElement(
+            'span',
+            { className: 'gm-opttext' },
+            React.createElement('span', { className: 'gm-optlabel' }, label),
+            hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
+          ),
+        )
+
+      /** 一行数字输入。失焦才提交,避免边打字边发请求。 */
+      const number = (key, label, hint, min, max) => {
+        const tagged = nextOnly.includes(key)
+        return React.createElement(
+          'div',
+          { className: 'gm-optrow gm-optrowTop', key },
+          React.createElement(
+            'span',
+            { className: 'gm-opttext' },
+            React.createElement(
+              'span',
+              { className: 'gm-optlabel' },
+              label,
+              tagged ? React.createElement('span', { className: 'gm-badge' }, t('opt.nextSession')) : null,
+            ),
+            hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
+          ),
+          React.createElement('input', {
+            className: 'gm-num',
+            type: 'number',
+            min,
+            max,
+            value: String(ed[key] === undefined ? '' : ed[key]),
+            disabled: busy,
+            onChange: (e) => {
+              const raw = e.target.value
+              setState((prev) =>
+                prev === null ? prev : { ...prev, editable: { ...prev.editable, [key]: raw === '' ? '' : Number(raw) } },
+              )
+            },
+            onBlur: (e) => {
+              const n = Number(e.target.value)
+              if (!Number.isFinite(n) || n < min || n > max) {
+                // 越界就回读一次,别把脏值留在界面上
+                load()
+                return
+              }
+              write(key, n)
+            },
+          }),
+        )
+      }
+
+      /** 一行文本输入。同样失焦提交。 */
+      const text = (key, label, hint) =>
+        React.createElement(
+          'div',
+          { className: 'gm-optrow gm-optrowTop', key },
+          React.createElement(
+            'span',
+            { className: 'gm-opttext' },
+            React.createElement('span', { className: 'gm-optlabel' }, label),
+            hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
+          ),
+          React.createElement('input', {
+            className: 'gm-input gm-optinput',
+            type: 'text',
+            value: String(ed[key] === undefined ? '' : ed[key]),
+            disabled: busy,
+            placeholder: '—',
+            onChange: (e) => {
+              const raw = e.target.value
+              setState((prev) =>
+                prev === null ? prev : { ...prev, editable: { ...prev.editable, [key]: raw } },
+              )
+            },
+            onBlur: (e) => write(key, e.target.value),
+          }),
+        )
+
+      // 整理后 raw 去向:三选一单选。默认归档。
+      const disposition = ed.organizedRawDisposition
+      const choices = ['archive', 'keep', 'delete']
+      const dispositionBlock = React.createElement(
+        'div',
+        { className: 'gm-optrow gm-optrowTop' },
+        React.createElement(
+          'span',
+          { className: 'gm-opttext' },
+          React.createElement('span', { className: 'gm-optlabel' }, t('opt.rawDisposition')),
+          React.createElement('span', { className: 'gm-hint' }, t('opt.rawDispositionHint')),
+        ),
+        React.createElement(
+          'div',
+          { className: 'gm-choices' },
+          choices.map((c) =>
+            React.createElement(
+              'label',
+              { className: 'gm-choice' + (disposition === c ? ' on' : ''), key: c },
+              React.createElement('input', {
+                type: 'radio',
+                name: 'gm-raw-disposition',
+                checked: disposition === c,
+                disabled: busy,
+                onChange: () => write('organizedRawDisposition', c),
+              }),
+              React.createElement('span', null, t('opt.raw.' + c)),
+            ),
+          ),
+          disposition === 'delete'
+            ? React.createElement('div', { className: 'gm-warn' }, t('opt.raw.deleteWarn'))
+            : null,
+        ),
+      )
+
+      return React.createElement(
+        'div',
+        { className: 'gm-opt' },
+        React.createElement('div', { className: 'gm-optitle' }, t('opt.title')),
+        React.createElement('div', { className: 'gm-hint' }, t('opt.desc')),
+
+        toggle('autoMemory', t('opt.autoMemory'), t('opt.autoMemoryHint')),
+        toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
+        number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
+        number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
+        dispositionBlock,
+        text('organizeModel', t('opt.organizeModel'), t('opt.organizeModelHint')),
+        text('organizeProvider', t('opt.organizeProvider'), t('opt.organizeProviderHint')),
+
+        err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+        note ? React.createElement('div', { className: 'gm-ok' }, note) : null,
+
+        React.createElement(
+          'div',
+          { className: 'gm-locked' },
+          React.createElement('div', { className: 'gm-optlabel' }, t('opt.lockedTitle')),
+          React.createElement('div', { className: 'gm-hint' }, t('opt.lockedDesc')),
+          React.createElement(
+            'code',
+            { className: 'gm-codepath' },
+            String(locked.configFile || 'cordis.patch.yml') + ' → ' + String(locked.configKey || 'allowLanAccess'),
+          ),
+          React.createElement(
+            'div',
+            { className: 'gm-hint' },
+            String(locked.configKey || 'allowLanAccess') + ' = ' + String(locked.allowLanAccess === true),
+          ),
+        ),
+      )
+    }
 
     /**
      * 按分类分桶,给紧凑视图用。
@@ -1367,6 +1684,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             )
           : null,
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement(OptionsBlock, { t }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement(OrganizeBlock, { t, onApplied: () => load('organized') }),
         React.createElement('div', { className: 'gm-sep' }),

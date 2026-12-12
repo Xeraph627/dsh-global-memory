@@ -34,3 +34,8 @@
         organizeModel: ''
         # 上面那个模型的 provider。同样留空 = 跟随宿主默认。
         organizeProvider: ''
+        # AI 整理成功后,那些已被整理进正式条目的「待整理」流水怎么处理。
+        #   archive = 收进归档,可找回(默认)
+        #   keep    = 原样保留。注意:下次整理会把它们再喂一遍
+        #   delete  = 直接删除,不可恢复
+        organizedRawDisposition: archive
