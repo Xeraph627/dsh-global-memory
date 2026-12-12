@@ -70,22 +70,38 @@ const HINT_FORM = 'notice'
  * 注意这是 **schemastery**(宿主的插件 Config 用这套),不是 zod。
  * `.default()` 的字段在用户不写配置时也会出现在 config 里。
  */
+/**
+ * 插件配置。
+ *
+ * **`.volatile()` 是必须的,不是装饰。** 宿主的 settings 服务只把标了
+ * `meta.volatile` 的字段当成「可以不重挂载就改」的活字段;一个都没有时
+ * `volatileForm()` 返回 undefined,写配置会直接报
+ * `Plugin entry "..." has no volatile fields`。
+ *
+ * 所以标与不标是按「这一项该不该在界面上改」来定的:
+ * - 标了 = 选项界面里能改,改完立刻生效;
+ * - 不标 = 只能改文件。`allowLanAccess` 故意不标 —— 安全项不放进界面。
+ */
 export const Config = z.object({
   autoMemory: z
     .boolean()
     .default(false)
+    .volatile()
     .description('允许模型自己判断哪些内容值得记并主动调用 memory_write。关闭时只有你点「记住」才会写入。'),
   injectBudgetChars: z
     .number()
     .default(4000)
+    .volatile()
     .description('首轮注入系统提示的记忆正文字符上限。超出部分按分类整块裁掉,并注明省略条数。'),
   maxWritesPerTurn: z
     .number()
     .default(DEFAULT_MAX_WRITES_PER_TURN)
+    .volatile()
     .description('每个回合模型最多主动写入的记忆条数。'),
   hintEnabled: z
     .boolean()
     .default(false)
+    .volatile()
     .description('会话中途有新记忆时,在下一步之前补一条提示。关闭时中途写入完全静默。'),
   allowLanAccess: z
     .boolean()
@@ -94,14 +110,17 @@ export const Config = z.object({
   organizeModel: z
     .string()
     .default('')
+    .volatile()
     .description('AI 整理用哪个模型。留空 = 跟随宿主当前默认模型。'),
   organizeProvider: z
     .string()
     .default('')
+    .volatile()
     .description('AI 整理的 provider。留空 = 跟随宿主当前默认。一般只需填 organizeModel。'),
   organizedRawDisposition: z
     .union(['archive', 'keep', 'delete'])
     .default('archive')
+    .volatile()
     .description(
       'AI 整理成功之后,那些已被整理进正式条目的「待整理」流水怎么处理。archive = 收进归档(可找回,默认);keep = 原样保留;delete = 删除(不可恢复)。',
     ),
@@ -122,6 +141,33 @@ function sessionIdOf(session) {
 }
 
 /**
+ * 把配置字段解包成裸值。
+ *
+ * **标了 `.volatile()` 的字段不是裸值。** schemastery 会把它包成一个
+ * `{ get(), [cosmokit.volatile.write] }` 的句柄 —— 这是宿主能「原地改」
+ * 活字段的机制。直接拿它跟字面量比永远不相等:
+ *
+ *     config.autoMemory === true   // 永远是 false,哪怕配置里写的是 true
+ *
+ * 所以读配置必须先解包。没标 volatile 的字段(比如 allowLanAccess)是裸值,
+ * 原样返回。
+ *
+ * @param {any} value 配置字段
+ * @returns {any} 裸值
+ */
+function unwrapConfigValue(value) {
+  if (value === null || typeof value !== 'object') return value
+  if (typeof value.get === 'function') {
+    try {
+      return value.get()
+    } catch {
+      return undefined
+    }
+  }
+  return value
+}
+
+/**
  * 从宿主配置对象里读出本插件认识的字段。
  *
  * 单独抽出来是因为配置**可以在运行时改**(设置页的选项界面走
@@ -131,21 +177,23 @@ function sessionIdOf(session) {
  * @param {any} config 已校验的配置
  * @returns {object} 归一化后的配置
  */
-function readConfig(config) {
+export function readConfig(config) {
+  const get = (key) => unwrapConfigValue(config?.[key])
   return {
-    autoMemory: config?.autoMemory === true,
-    injectBudgetChars: Math.max(200, Number(config?.injectBudgetChars) || 4000),
-    maxWritesPerTurn: Math.max(1, Number(config?.maxWritesPerTurn) || DEFAULT_MAX_WRITES_PER_TURN),
-    hintEnabled: config?.hintEnabled === true,
-    allowLanAccess: config?.allowLanAccess === true,
-    organizeModel: typeof config?.organizeModel === 'string' ? config.organizeModel.trim() : '',
-    organizeProvider: typeof config?.organizeProvider === 'string' ? config.organizeProvider.trim() : '',
+    autoMemory: get('autoMemory') === true,
+    injectBudgetChars: Math.max(200, Number(get('injectBudgetChars')) || 4000),
+    maxWritesPerTurn: Math.max(1, Number(get('maxWritesPerTurn')) || DEFAULT_MAX_WRITES_PER_TURN),
+    hintEnabled: get('hintEnabled') === true,
+    // 这个字段没标 volatile,所以是裸值;走 get 也一样,留个统一的读法。
+    allowLanAccess: get('allowLanAccess') === true,
+    organizeModel: typeof get('organizeModel') === 'string' ? get('organizeModel').trim() : '',
+    organizeProvider: typeof get('organizeProvider') === 'string' ? get('organizeProvider').trim() : '',
     // 整理之后 raw 流水去哪:keep(保留) / archive(归档) / delete(删除)。
     // 默认归档 —— 保留会让下次整理把已整理过的流水再喂一遍,越整越啰嗦。
-    organizedRawDisposition:
-      config?.organizedRawDisposition === 'keep' || config?.organizedRawDisposition === 'delete'
-        ? config.organizedRawDisposition
-        : 'archive',
+    organizedRawDisposition: (() => {
+      const v = get('organizedRawDisposition')
+      return v === 'keep' || v === 'delete' ? v : 'archive'
+    })(),
   }
 }
 

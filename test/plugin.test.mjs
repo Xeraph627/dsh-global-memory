@@ -339,11 +339,70 @@ test('界面层用 ctx.inject 等 webServer,而不是开机时 get 一下', () =
 })
 
 test('Config 默认值:autoMemory 关、hint 关', () => {
-  const parsed = plugin.Config({})
+  // 注意:标了 volatile 的字段,Config() 给的是 { get() } 句柄而不是裸值,
+  // 所以这里必须经 readConfig 读 —— 那才是运行时真正的读法。
+  const parsed = plugin.readConfig(plugin.Config({}))
   assert.equal(parsed.autoMemory, false)
   assert.equal(parsed.hintEnabled, false)
   assert.equal(parsed.injectBudgetChars, 4000)
   assert.equal(parsed.maxWritesPerTurn, 3)
+  assert.equal(parsed.organizedRawDisposition, 'archive', '整理后流水默认归档')
+  assert.equal(parsed.allowLanAccess, false)
+})
+
+test('readConfig 能解包 volatile 句柄,不会把 true 读成 false', () => {
+  // 回归用例。标了 .volatile() 的字段被 schemastery 包成 { get(), [write] },
+  // 直接跟字面量比永远不相等 —— 曾经因此让「让模型自己记忆」开关形同虚设:
+  // 界面勾上了、写进文件了,运行时读到的却还是 false。
+  const parsed = plugin.readConfig(plugin.Config({ autoMemory: true, hintEnabled: true, organizedRawDisposition: 'delete' }))
+  assert.equal(parsed.autoMemory, true, 'volatile 字段的 true 必须读得出来')
+  assert.equal(parsed.hintEnabled, true)
+  assert.equal(parsed.organizedRawDisposition, 'delete')
+
+  // 普通对象(settings.describe() 那种已经解包过的)也照常工作
+  const plain = plugin.readConfig({ autoMemory: true, organizedRawDisposition: 'keep', organizeModel: '  m1  ' })
+  assert.equal(plain.autoMemory, true)
+  assert.equal(plain.organizedRawDisposition, 'keep')
+  assert.equal(plain.organizeModel, 'm1', '字符串要 trim')
+})
+
+test('可改字段必须标 volatile,否则宿主拒绝写配置', () => {
+  // 回归用例。宿主的 settings 服务只把标了 meta.volatile 的字段当成
+  // 「可以不重挂载就改」的活字段;一个都没有时 volatileForm() 返回
+  // undefined,写配置直接报 `Plugin entry "..." has no volatile fields`。
+  // 第一次做选项界面就是漏了这个,界面上点保存必失败。
+  //
+  // 测试环境里没有 schemastery 依赖,所以直接读 toJSON() 的 refs:
+  // 每个字段的 meta 都在那儿,按描述文字认出是哪个字段。
+  const refs = Object.values(plugin.Config.toJSON().refs || {})
+  /** 按描述里的一段特征文字找字段。 */
+  const field = (needle) => refs.find((r) => typeof r.meta?.description === 'string' && r.meta.description.includes(needle))
+
+  const editable = [
+    ['模型自己判断', 'autoMemory'],
+    ['会话中途', 'hintEnabled'],
+    ['注入系统提示', 'injectBudgetChars'],
+    ['每个回合', 'maxWritesPerTurn'],
+    ['待整理', 'organizedRawDisposition'],
+    ['整理用哪个模型', 'organizeModel'],
+    ['provider', 'organizeProvider'],
+  ]
+  for (const [needle, name] of editable) {
+    const f = field(needle)
+    assert.ok(f, `找不到字段 ${name}(描述含「${needle}」)`)
+    assert.equal(f.meta.volatile, true, `字段 ${name} 必须标 volatile,否则界面改不了`)
+  }
+
+  // 安全项刻意不标:它只能改文件,界面里不提供开关
+  const lan = field('局域网')
+  assert.ok(lan, 'allowLanAccess 仍要在 schema 里')
+  assert.notEqual(lan.meta.volatile, true, 'allowLanAccess 不能标 volatile')
+
+  // 宿主那一侧会认为「至少有一个可改字段」,写配置才不会报错
+  assert.ok(
+    refs.some((r) => r.meta?.volatile === true),
+    '至少要有一个 volatile 字段,否则写配置报 no volatile fields',
+  )
 })
 
 test('domain spec 合法:名字匹配、global 不接受 null', async () => {
