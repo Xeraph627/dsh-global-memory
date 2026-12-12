@@ -17,7 +17,10 @@ import {
   MAX_TEXT_CHARS,
   findDuplicate,
   makeEntryId,
+  categoryNames,
   normalizeCategory,
+  normalizeCategoryList,
+  sanitizeCategoryName,
   normalizeText,
   scanSecrets,
 } from './pure.js'
@@ -100,11 +103,44 @@ export class MemoryStore {
    * @param {import('./domain.js').buildDomainSpec extends Function ? any : any} deps.domain 已打开的 Domain
    * @param {{ raw: string, organized: string, archive: string }} deps.tables 表名
    * @param {() => number} [deps.now] 时间源,测试可注入
+   * @param {() => Array<{ name: string, label: string }>} [deps.categories]
+   *   取当前生效的分类表。用函数而不是数组,是因为分类可以在设置页
+   *   运行时改,存一份快照会读到旧值。
+   * @param {() => boolean} [deps.allowNewCategories]
+   *   是否允许表外的新分类名。开着时新名字会被接受而不是归到兜底。
    */
-  constructor({ domain, tables, now = () => Date.now() }) {
+  constructor({ domain, tables, now = () => Date.now(), categories, allowNewCategories }) {
     this.domain = domain
     this.tables = tables
     this.now = now
+    /** @type {() => Array<{ name: string, label: string }>} */
+    this.categories = typeof categories === 'function' ? categories : () => normalizeCategoryList()
+    /** @type {() => boolean} */
+    this.allowNewCategories = typeof allowNewCategories === 'function' ? allowNewCategories : () => false
+  }
+
+  /**
+   * 把分类规整到当前分类表内。
+   *
+   * `allowNewCategories` 开着时,形状合法的新名字原样接受 —— 这是「让 AI
+   * 自己拓展分类」的实现点。注意仍然要过 `sanitizeCategoryName`:允许新名字
+   * 不等于允许垃圾,否则模型能写进空白、超长、带特殊符号的分类名,界面分组
+   * 和注入都会跟着坏掉。
+   *
+   * @param {unknown} value 原始分类
+   * @returns {string} 合法分类名
+   */
+  cat(value) {
+    if (this.allowNewCategories()) {
+      const fresh = sanitizeCategoryName(value)
+      if (fresh !== null) {
+        const known = categoryNames(this.categories())
+        if (known.includes(fresh)) return fresh
+        // 新名字:接受,但兜底分类名要归位(它可能不在用户的自定义表里)
+        return fresh
+      }
+    }
+    return normalizeCategory(value, this.categories())
   }
 
   /** @returns {any} raw 表句柄 */
@@ -185,7 +221,7 @@ export class MemoryStore {
     const entry = {
       id: makeEntryId(ts),
       text: normalized.text,
-      category: normalizeCategory(input?.category),
+      category: this.cat(input?.category),
       createdAt: ts,
       updatedAt: ts,
       origin: typeof input?.origin === 'string' ? input.origin : 'agent',
@@ -219,7 +255,7 @@ export class MemoryStore {
       ? query.text.trim().toLowerCase().split(/\s+/).filter(Boolean)
       : []
     const category = typeof query.category === 'string' && query.category.trim() !== ''
-      ? normalizeCategory(query.category)
+      ? this.cat(query.category)
       : null
 
     /** @type {Array<{ row: object, layer: string }>} */
@@ -234,7 +270,7 @@ export class MemoryStore {
     const matched = []
     for (const item of pool) {
       const row = item.row
-      if (category !== null && normalizeCategory(row.category) !== category) continue
+      if (category !== null && this.cat(row.category) !== category) continue
       if (terms.length === 0) {
         matched.push(item)
         continue
@@ -345,7 +381,7 @@ export class MemoryStore {
       if (!secret.safe) return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits } }
       next.text = normalized.text
     }
-    if (patch.category !== undefined) next.category = normalizeCategory(patch.category)
+    if (patch.category !== undefined) next.category = this.cat(patch.category)
     if (patch.locked !== undefined) next.locked = patch.locked === true
     else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
     next.updatedAt = this.now()
@@ -385,7 +421,7 @@ export class MemoryStore {
       prepared.push({
         id: makeEntryId(now),
         text: normalized.text,
-        category: normalizeCategory(raw?.category),
+        category: this.cat(raw?.category),
         createdAt: now,
         updatedAt: now,
         origin: typeof options.origin === 'string' ? options.origin : 'organize',

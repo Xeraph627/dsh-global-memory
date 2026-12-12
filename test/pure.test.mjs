@@ -5,6 +5,8 @@ import {
   condenseForMemory,
   extractTextFromBlocks,
   normalizeCategory,
+  normalizeCategoryList,
+  sanitizeCategoryName,
   normalizeText,
   scanSecrets,
   normalizeForCompare,
@@ -22,6 +24,45 @@ test('normalizeCategory 只认白名单', () => {
   assert.equal(normalizeCategory('nonsense'), 'other')
   assert.equal(normalizeCategory(undefined), 'other')
   assert.equal(normalizeCategory(42), 'other')
+})
+
+test('normalizeCategory 能按自定义分类表校验', () => {
+  const custom = [{ name: 'persona', label: '人设' }, { name: 'other', label: '其它' }]
+  assert.equal(normalizeCategory('persona', custom), 'persona', '自定义分类要认')
+  assert.equal(normalizeCategory('user', custom), 'other', '内置但不在自定义表里的要归兜底')
+  // 也支持纯字符串数组
+  assert.equal(normalizeCategory('a', ['a', 'other']), 'a')
+})
+
+test('normalizeCategoryList:归一化配置里的分类表', () => {
+  // 纯字符串
+  assert.deepEqual(normalizeCategoryList(['a', 'b']), [
+    { name: 'a', label: 'a' },
+    { name: 'b', label: 'b' },
+    { name: 'other', label: '其它' },
+  ], '兜底分类要自动补上')
+
+  // { name, label } 形态
+  const withLabel = normalizeCategoryList([{ name: 'persona', label: '人设' }])
+  assert.deepEqual(withLabel[0], { name: 'persona', label: '人设' })
+
+  // 空输入回落到内置表
+  const fallback = normalizeCategoryList([])
+  assert.ok(fallback.length >= 6, '空配置要用内置表')
+  assert.ok(fallback.some((c) => c.name === 'user'))
+
+  // 脏数据:非法名字、重复、非字符串
+  const messy = normalizeCategoryList(['A', 'a', '中文', 42, null, { name: '' }, 'ok-name'])
+  const names = messy.map((c) => c.name)
+  assert.equal(names.filter((n) => n === 'a').length, 1, '重复要去掉(大小写归一后算重复)')
+  assert.ok(names.includes('ok-name'), '合法名字要留下')
+  assert.ok(!names.includes('中文'), '非 ASCII 名字要拒掉')
+})
+
+test('normalizeCategoryList 给内置分类配中文展示名', () => {
+  const list = normalizeCategoryList(null)
+  const user = list.find((c) => c.name === 'user')
+  assert.equal(user.label, '关于用户', 'user 的展示名是「关于用户」,不是「关于主人」')
 })
 
 test('normalizeText 折叠空行并拒空', () => {
@@ -129,7 +170,7 @@ test('renderMemoryBlock 按分类分组并支持预算截断', () => {
   const full = renderMemoryBlock(rows, { budgetChars: 4000 })
   assert.equal(full.included, 3)
   assert.equal(full.omitted, 0)
-  assert.ok(full.text.includes('【关于主人】'))
+  assert.ok(full.text.includes('【关于用户】'))
   assert.ok(full.text.includes('- 喜欢大白饭'))
   assert.ok(full.text.includes('【长期规则】'))
 
@@ -150,7 +191,7 @@ test('renderHint 只报条数与分类', () => {
     { category: 'project' },
   ])
   assert.ok(hint.includes('3 条'))
-  assert.ok(hint.includes('关于主人 ×2'))
+  assert.ok(hint.includes('关于用户 ×2'))
   assert.ok(hint.includes('项目与环境 ×1'))
   assert.ok(hint.length <= 200, `提示要短: ${hint.length}`)
 })

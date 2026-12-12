@@ -499,7 +499,7 @@ test('设置页:拉到列表并渲染条目,分类用中文标签', async () => 
   await new Promise((r) => setTimeout(r, 10))
   const rerendered = React.render(section.Component({ close() {} }))
 
-  // 默认紧凑视图,分类是收起的 —— 先展开「关于主人」那一组
+  // 默认紧凑视图,分类是收起的 —— 先展开「关于用户」那一组
   const head = find(rerendered, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
   assert.ok(head !== undefined, '紧凑视图要有可点的分类头')
   head.props.onClick()
@@ -507,7 +507,7 @@ test('设置页:拉到列表并渲染条目,分类用中文标签', async () => 
 
   const allText = textOf(opened)
   assert.ok(allText.includes('主人爱吃大白饭'), '展开分类后要能看到条目正文')
-  assert.ok(allText.includes('关于主人'), '分类要显示中文标签')
+  assert.ok(allText.includes('关于用户'), '分类要显示中文标签')
   assert.ok(allText.includes('正式条目'))
 })
 
@@ -571,7 +571,7 @@ test('搜索:按正文子串过滤,空格分词全命中,清空后回到全量',
   // 清空回到全量
   searchBox().props.onChange({ target: { value: '' } })
   text = textOf(React.render(section.Component({ close() {} })))
-  assert.ok(text.includes('主人爱吃大白饭') || text.includes('关于主人'), '清空后要回到全量(紧凑视图只显示分类头)')
+  assert.ok(text.includes('主人爱吃大白饭') || text.includes('关于用户'), '清空后要回到全量(紧凑视图只显示分类头)')
 })
 
 test('紧凑视图:同分类折叠成一组,点开才出条目;展开视图全部平铺', async () => {
@@ -607,10 +607,10 @@ test('紧凑视图:同分类折叠成一组,点开才出条目;展开视图全�
   assert.equal(current.length, 2, '两个分类要各成一组')
   let text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(!text.includes('主人爱吃大白饭'), '默认收起时不该看到条目正文')
-  assert.ok(text.includes('关于主人'), '但分类名要露出来')
+  assert.ok(text.includes('关于用户'), '但分类名要露出来')
   assert.ok(text.includes('项目与环境'), '第二个分类也要露出来')
 
-  // 展开「关于主人」:组内 2 条出来,另一组仍收着
+  // 展开「关于用户」:组内 2 条出来,另一组仍收着
   heads()[0].props.onClick()
   text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('主人爱吃大白饭'), '展开后要看到这一组的条目')
@@ -1467,4 +1467,176 @@ test('导入:解不出条目时说人话而不是报错', async () => {
 
   const text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('没能从里面认出记忆条目'), text)
+})
+
+// ---------- 可配置分类 ----------
+
+test('选项:分类表能编辑,保存时按数组提交', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        return jsonResponse(200, {
+          ok: true,
+          ns: 'global-memory',
+          revision: 0,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'persona', label: '人设' }, { name: 'other', label: '其它' }],
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: ['injectBudgetChars'],
+        })
+      }
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        return jsonResponse(200, {
+          ok: true, revision: 1,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'persona', label: '人设' }, { name: 'mood', label: '心情' }, { name: 'other', label: '其它' }],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const text = textOf(tree)
+  assert.ok(text.includes('记忆分类'), '要有分类表区块')
+  assert.ok(text.includes('允许 AI 新添分类名'), '要有 allowNewCategories 开关')
+
+  // 分类名输入框里应该有宿主给的分类
+  const nameInputs = find(tree, (n) => n.type === 'input' && n.props.className && n.props.className.includes('gm-catname'))
+  assert.equal(nameInputs.length, 2, '两条分类各一个名字框')
+  assert.equal(nameInputs[0].props.value, 'persona')
+
+  // 加一个分类再保存
+  const addBtn = find(tree, (n) => n.type === 'button' && textOf(n).includes('加一个分类'))[0]
+  assert.ok(addBtn, '要有加分类按钮')
+  await addBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree2 = React.render(section.Component({ close() {} }))
+  const names2 = find(tree2, (n) => n.type === 'input' && n.props.className && n.props.className.includes('gm-catname'))
+  assert.equal(names2.length, 3, '加完之后三行')
+
+  // 填名字
+  await names2[2].props.onChange({ target: { value: 'mood' } })
+  await new Promise((r) => setTimeout(r, 10))
+  tree2 = React.render(section.Component({ close() {} }))
+  const labels2 = find(tree2, (n) => n.type === 'input' && n.props.className && n.props.className.includes('gm-catlabel'))
+  await labels2[2].props.onChange({ target: { value: '心情' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 保存
+  tree2 = React.render(section.Component({ close() {} }))
+  const saveBtn = find(tree2, (n) => n.type === 'button' && textOf(n).includes('保存'))[0]
+  await saveBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.ok(writes.length >= 1, '要发出写请求')
+  const sent = writes[writes.length - 1].patch.categories
+  assert.ok(Array.isArray(sent), '分类表要以数组提交')
+  assert.ok(sent.some((c) => c.name === 'mood'), '新加的分类要发上去')
+})
+
+test('选项:分类名不合法时当场拦下,不发请求', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        return jsonResponse(200, {
+          ok: true, ns: 'global-memory', revision: 0,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'ok', label: 'OK' }, { name: 'other', label: '其它' }],
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: [],
+        })
+      }
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, revision: 1 })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 把第一行的名字改成非法值
+  let tree = React.render(section.Component({ close() {} }))
+  const names = find(tree, (n) => n.type === 'input' && n.props.className && n.props.className.includes('gm-catname'))
+  await names[0].props.onChange({ target: { value: '中文' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const saveBtn = find(tree, (n) => n.type === 'button' && textOf(n).includes('保存'))[0]
+  await saveBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(writes.length, 0, '非法名字不该发请求')
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('只能用小写字母开头'), '要提示哪里不对')
+})
+
+test('主面板按宿主给的分类表分组', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) {
+        return jsonResponse(200, {
+          ok: true, ns: 'global-memory', revision: 0,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'persona', label: '人设' }, { name: 'other', label: '其它' }],
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: [],
+        })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [
+            { id: '1', text: '一条人设', category: 'persona', createdAt: 1 },
+            { id: '2', text: '一条旧分类的', category: 'project', createdAt: 2 },
+          ],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+  const text = textOf(React.render(section.Component({ close() {} })))
+
+  assert.ok(text.includes('人设'), '自定义分类的展示名要出现')
+  // 表外分类(project)不能凭空消失,要并到兜底组
+  assert.ok(text.includes('其它'), '表外分类要并到兜底组,不能丢')
 })

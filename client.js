@@ -75,8 +75,119 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
     /** 接口前缀,必须和宿主 index.js 里的 API_BASE 一致。 */
     const API_BASE = '/dsh-global-memory-api'
 
-    /** 分类白名单,跟宿主 src/pure.js 的 CATEGORIES 一致。 */
-    const CATEGORIES = ['user', 'project', 'rule', 'fact', 'meme', 'other']
+    /**
+     * 内置分类表,跟宿主 src/pure.js 的 CATEGORIES 一致。
+     *
+     * **这是首屏兜底,不是权威值。** 分类可以在设置页改,真正的表从
+     * `/settings/read` 的 `categories` 拿。在拿到之前先用这份,免得
+     * 界面空一拍。
+     */
+    const FALLBACK_CATEGORIES = ['user', 'project', 'rule', 'fact', 'meme', 'other']
+
+    /** 兜底分类名。任何认不出的分类都落到这里。 */
+    const FALLBACK_CATEGORY = 'other'
+
+    /**
+     * 把宿主给的分类表规整成 `[{ name, label }]`。
+     *
+     * 客户端也要做一遍,因为界面不能假设宿主永远给对的形状 —— 配置里
+     * 写错一个字段,不该让整页分组崩掉。
+     *
+     * @param {unknown} input 宿主给的分类表
+     * @returns {Array<{ name: string, label: string }>} 分类表
+     */
+    const normalizeCategories = (input) => {
+      const out = []
+      const seen = new Set()
+      if (Array.isArray(input)) {
+        for (const item of input) {
+          const name = typeof item === 'string' ? item : item && item.name
+          if (typeof name !== 'string') continue
+          const key = name.trim().toLowerCase()
+          if (key === '' || seen.has(key)) continue
+          seen.add(key)
+          const label = typeof item === 'object' && item !== null && typeof item.label === 'string' ? item.label.trim() : ''
+          out.push({ name: key, label: label || key })
+        }
+      }
+      if (out.length === 0) {
+        return FALLBACK_CATEGORIES.map((name) => ({ name, label: name }))
+      }
+      if (!seen.has(FALLBACK_CATEGORY)) out.push({ name: FALLBACK_CATEGORY, label: FALLBACK_CATEGORY })
+      return out
+    }
+
+    /**
+     * 分类的展示名。
+     *
+     * 优先用宿主给的 label;但内置分类在客户端有本地化文案(`cat.xxx`),
+     * 那个更准 —— 比如英文界面下 label 是中文,而 `cat.user` 是 "About user"。
+     * 所以内置分类走文案,自定义分类用 label,最后才退回名字本身。
+     *
+     * @param {{ name: string, label: string }} category 分类
+     * @param {Function} t 文案函数
+     * @returns {string} 展示名
+     */
+    const categoryLabel = (category, t) => {
+      const localized = t('cat.' + category.name)
+      // t() 查不到时通常原样返回 key,认这个特征
+      if (typeof localized === 'string' && localized !== 'cat.' + category.name) return localized
+      return category.label || category.name
+    }
+
+    /**
+     * 当前生效的分类表,模块级共享。
+     *
+     * 为什么不做成 React state 逐层传:分类表全局只有一份,而用到它的地方
+     * 分散在 MemoryCard、MemoryPanel 内部的几个函数和 groupByCategory 里,
+     * 逐层往下传会把 props 搞得很难看。它只在 `/settings/read` 之后变一次,
+     * 变化时靠下面那个版本号触发重渲染。
+     */
+    let activeCategories = normalizeCategories(null)
+
+    /** 分类表的版本号。改分类表时自增,让读到它的组件重新渲染。 */
+    let categoriesVersion = 0
+
+    /** 订阅分类表变化的监听者(由各个面板注册)。 */
+    const categoryListeners = new Set()
+
+    /**
+     * 换一份分类表并通知所有面板。
+     * @param {unknown} input 宿主给的分类表
+     */
+    const setActiveCategories = (input) => {
+      const next = normalizeCategories(input)
+      // 内容没变就别触发重渲染,免得每次打开设置页都闪一下
+      const same =
+        next.length === activeCategories.length &&
+        next.every((c, i) => c.name === activeCategories[i].name && c.label === activeCategories[i].label)
+      if (same) return
+      activeCategories = next
+      categoriesVersion += 1
+      for (const fn of categoryListeners) {
+        try {
+          fn(categoriesVersion)
+        } catch {
+          // 某个面板的订阅挂了不该影响其他面板
+        }
+      }
+    }
+
+    /**
+     * 把分类规整到当前分类表内,并拿到展示名。
+     * @param {unknown} value 原始分类
+     * @returns {{ name: string, label: string }} 分类
+     */
+    const resolveCategory = (value) => {
+      const key = typeof value === 'string' ? value.trim().toLowerCase() : ''
+      const hit = activeCategories.find((c) => c.name === key)
+      if (hit) return hit
+      const fallback = activeCategories.find((c) => c.name === FALLBACK_CATEGORY)
+      return fallback || { name: FALLBACK_CATEGORY, label: FALLBACK_CATEGORY }
+    }
+
+    /** 当前分类的名字列表。 */
+    const categoryNamesNow = () => activeCategories.map((c) => c.name)
 
     const CSS = [
       '.gm-action{display:inline-flex;align-items:center;gap:4px;border:none;background:transparent;cursor:pointer;padding:2px 6px;border-radius:6px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary);opacity:.75;transition:opacity .15s,background .15s,color .15s}',
@@ -159,6 +270,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       // 模型选择器
       '.gm-optblock{display:flex;flex-direction:column;gap:6px}',
       '.gm-select{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;max-width:320px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+      // 分类表编辑器:每行「名字 + 显示名 + 删」
+      '.gm-catlist{display:flex;flex-direction:column;gap:4px}',
+      '.gm-catrow{display:flex;gap:6px;align-items:center}',
+      '.gm-catname{width:120px;flex:none;font-family:ui-monospace,Consolas,monospace;font-size:11px}',
+      '.gm-catlabel{flex:1 1 auto;max-width:200px}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -232,7 +348,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.storePath': '存储位置:$DSH_HOME/storages/global_memory/,所有 profile 共用。',
         'panel.cat': '分类',
 
-        'cat.user': '关于主人',
+        'cat.user': '关于用户',
         'cat.project': '项目与环境',
         'cat.rule': '规则',
         'cat.fact': '事实',
@@ -317,6 +433,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.injectBudgetCharsHint': '超出部分按分类整块裁掉。调大会多占上下文。',
         'opt.maxWritesPerTurn': '每回合最多写入条数',
         'opt.maxWritesPerTurnHint': '防止模型一次刷太多。',
+        'opt.categories': '记忆分类',
+        'opt.categoriesHint': '改完已有条目不会自动迁移 —— 不在新表里的分类会显示成「其它」,可以在上面逐条改。留空 = 用内置的六个分类。',
+        'opt.categoriesReset': '恢复内置分类',
+        'opt.categoriesAdd': '加一个分类',
+        'opt.categoriesName': '名字(小写英文)',
+        'opt.categoriesLabel': '显示名',
+        'opt.categoriesRemove': '删除',
+        'opt.categoriesNeedOne': '至少要留一个分类。',
+        'opt.categoriesBadName': '分类名只能用小写字母开头,后面接小写字母、数字、- 或 _。',
+        'opt.allowNewCategories': '允许 AI 新添分类名',
+        'opt.allowNewCategoriesHint': '开着时模型可以用表里没有的分类名,更灵活;但分类可能慢慢碎片化 —— 同一个意思被写成好几个名字。',
         'opt.rawDisposition': '整理后「待整理」条目去哪',
         'opt.rawDispositionHint': 'AI 整理成功后,那些已被整理进正式条目的流水怎么处理。',
         'opt.raw.archive': '收进归档(可找回)',
@@ -554,9 +681,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
     const MemoryCard = ({ row, t, onChanged, readOnly }) => {
       const [editing, setEditing] = React.useState(false)
       const [draft, setDraft] = React.useState(String(row.text ?? ''))
-      const [category, setCategory] = React.useState(
-        CATEGORIES.includes(row.category) ? row.category : 'other',
-      )
+      const [category, setCategory] = React.useState(resolveCategory(row.category).name)
       const [busy, setBusy] = React.useState(false)
       const [err, setErr] = React.useState('')
 
@@ -616,8 +741,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                 React.createElement(
                   'select',
                   { value: category, onChange: (e) => setCategory(e.target.value) },
-                  CATEGORIES.map((c) =>
-                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  activeCategories.map((c) =>
+                    React.createElement('option', { key: c.name, value: c.name }, categoryLabel(c, t)),
                   ),
                 ),
                 React.createElement(
@@ -633,7 +758,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                     onClick: () => {
                       setEditing(false)
                       setDraft(String(row.text ?? ''))
-                      setCategory(CATEGORIES.includes(row.category) ? row.category : 'other')
+                      setCategory(resolveCategory(row.category).name)
                       setErr('')
                     },
                   },
@@ -793,8 +918,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                     value: entry.category,
                     onChange: (e) => patch(index, { category: e.target.value }),
                   },
-                  CATEGORIES.map((c) =>
-                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  activeCategories.map((c) =>
+                    React.createElement('option', { key: c.name, value: c.name }, categoryLabel(c, t)),
                   ),
                 ),
                 React.createElement(
@@ -1112,8 +1237,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                     value: entry.category,
                     onChange: (e) => patch(index, { category: e.target.value }),
                   },
-                  CATEGORIES.map((c) =>
-                    React.createElement('option', { key: c, value: c }, t('cat.' + c)),
+                  activeCategories.map((c) =>
+                    React.createElement('option', { key: c.name, value: c.name }, categoryLabel(c, t)),
                   ),
                 ),
                 React.createElement(
@@ -1246,8 +1371,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         setErr('')
         try {
           const out = await api('/settings/read')
-          if (out && out.ok) setState(out)
-          else setErr(t('opt.errLoad', { msg: (out && out.error) || '' }))
+          if (out && out.ok) {
+            setState(out)
+            // 顺手把分类表同步过来 —— 这是客户端唯一拿得到分类表的入口,
+            // 主面板靠订阅它来换分组。
+            if (out.categories !== undefined) setActiveCategories(out.categories)
+          } else setErr(t('opt.errLoad', { msg: (out && out.error) || '' }))
         } catch (error) {
           setErr(t('opt.errLoad', { msg: (error && error.message) || '' }))
         }
@@ -1303,8 +1432,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                     editable: out.editable || prev.editable,
                     // 换上新 revision,下次保存才不会撞乐观锁
                     revision: typeof out.revision === 'number' ? out.revision : prev.revision,
+                    // 分类表可能刚被改过,跟着回填
+                    categories: Array.isArray(out.categories) ? out.categories : prev.categories,
                   },
             )
+            // 分类表变了要让主面板跟着换分组
+            if (Array.isArray(out.categories)) setActiveCategories(out.categories)
             setNote(t('opt.saved'))
           } else {
             // 冲突时后端会带回最新 revision:先接住它,再提示用户重试
@@ -1610,6 +1743,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
         number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
         number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
+        React.createElement(CategoriesEditor, {
+          t,
+          rows: state.categories || normalizeCategories(null),
+          busy,
+          onSave: (next) => writePatch({ categories: next }),
+        }),
+        toggle('allowNewCategories', t('opt.allowNewCategories'), t('opt.allowNewCategoriesHint')),
         dispositionBlock,
         modelPicker(),
 
@@ -1636,11 +1776,144 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
     }
 
     /**
+     * 分类表编辑器。
+     *
+     * 分类表是个数组,和上面那些标量开关不一样,不能「改一下就提交」——
+     * 用户得能一次改几行再存。所以这里用本地草稿,点保存才写。
+     *
+     * 校验在客户端也做一遍:名字形状不对当场提示,不用等后端 400。
+     *
+     * @param {{ t: Function, rows: Array<{name: string, label: string}>, onSave: Function, busy: boolean }} props
+     * @returns {object} 编辑器
+     */
+    const CategoriesEditor = ({ t, rows, onSave, busy }) => {
+      const [draft, setDraft] = React.useState(rows)
+      const [err, setErr] = React.useState('')
+      // 外部值变了(比如保存成功后宿主回填),跟着刷新草稿
+      const signature = rows.map((r) => r.name + ':' + r.label).join('|')
+      const lastSig = React.useRef(signature)
+      React.useEffect(() => {
+        if (lastSig.current !== signature) {
+          lastSig.current = signature
+          setDraft(rows)
+        }
+      }, [signature])
+
+      /** 分类名合法形状,和宿主 CATEGORY_NAME_PATTERN 一致。 */
+      const validName = (name) => /^[a-z][a-z0-9_-]{0,31}$/.test(name)
+
+      const save = () => {
+        setErr('')
+        for (const row of draft) {
+          if (!validName(row.name)) {
+            setErr(t('opt.categoriesBadName'))
+            return
+          }
+        }
+        const names = draft.map((r) => r.name)
+        if (new Set(names).size !== names.length) {
+          setErr(t('opt.categoriesBadName'))
+          return
+        }
+        if (draft.length === 0) {
+          setErr(t('opt.categoriesNeedOne'))
+          return
+        }
+        onSave(draft)
+      }
+
+      return React.createElement(
+        'div',
+        { className: 'gm-optblock' },
+        React.createElement('div', { className: 'gm-optlabel' }, t('opt.categories')),
+        React.createElement('div', { className: 'gm-hint' }, t('opt.categoriesHint')),
+
+        React.createElement(
+          'div',
+          { className: 'gm-catlist' },
+          draft.map((row, index) =>
+            React.createElement(
+              'div',
+              { className: 'gm-catrow', key: index },
+              React.createElement('input', {
+                className: 'gm-input gm-catname',
+                type: 'text',
+                value: row.name,
+                disabled: busy,
+                placeholder: t('opt.categoriesName'),
+                onChange: (e) => {
+                  const next = draft.slice()
+                  next[index] = { ...next[index], name: e.target.value.trim().toLowerCase() }
+                  setDraft(next)
+                },
+              }),
+              React.createElement('input', {
+                className: 'gm-input gm-catlabel',
+                type: 'text',
+                value: row.label,
+                disabled: busy,
+                placeholder: t('opt.categoriesLabel'),
+                onChange: (e) => {
+                  const next = draft.slice()
+                  next[index] = { ...next[index], label: e.target.value }
+                  setDraft(next)
+                },
+              }),
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-btn',
+                  disabled: busy,
+                  title: t('opt.categoriesRemove'),
+                  onClick: () => setDraft(draft.filter((_, i) => i !== index)),
+                },
+                '×',
+              ),
+            ),
+          ),
+        ),
+
+        React.createElement(
+          'div',
+          { className: 'gm-row' },
+          React.createElement(
+            'button',
+            {
+              className: 'gm-btn',
+              disabled: busy,
+              onClick: () => setDraft([...draft, { name: '', label: '' }]),
+            },
+            t('opt.categoriesAdd'),
+          ),
+          React.createElement(
+            'button',
+            {
+              className: 'gm-btn',
+              disabled: busy,
+              onClick: () => setDraft(normalizeCategories(null)),
+            },
+            t('opt.categoriesReset'),
+          ),
+          React.createElement(
+            'button',
+            { className: 'gm-btn primary', disabled: busy, onClick: save },
+            busy ? t('opt.saving') : t('opt.save'),
+          ),
+        ),
+
+        err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+      )
+    }
+
+    /**
      * 按分类分桶,给紧凑视图用。
      *
-     * 顺序跟 CATEGORIES 一致(而不是按条数排),这样分类的位置是稳定的 ——
+     * 顺序跟**当前分类表**一致(而不是按条数排),这样分类的位置是稳定的 ——
      * 用户记住「规则在第 3 组」之后不会因为条数变化就找不到。
      * 空分类不出现,免得一堆空壳占地方。
+     *
+     * 表外的分类(比如改了分类表之后留下的旧数据)统一并到兜底组,
+     * 不能直接丢掉 —— 那会让条目在界面上凭空消失。
      *
      * @param {Array<object>} rows 条目
      * @returns {Array<{ category: string, rows: Array<object>, locked: number }>} 分组
@@ -1648,16 +1921,16 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
     const groupByCategory = (rows) => {
       const buckets = new Map()
       for (const row of rows) {
-        const key = CATEGORIES.includes(row.category) ? row.category : 'other'
+        const key = resolveCategory(row.category).name
         if (!buckets.has(key)) buckets.set(key, [])
         buckets.get(key).push(row)
       }
       const out = []
-      for (const category of CATEGORIES) {
-        const bucket = buckets.get(category)
+      for (const c of activeCategories) {
+        const bucket = buckets.get(c.name)
         if (bucket === undefined || bucket.length === 0) continue
         out.push({
-          category,
+          category: c.name,
           rows: bucket,
           locked: bucket.filter((r) => r.locked === true).length,
         })
@@ -1678,6 +1951,34 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [query, setQuery] = React.useState('')
       // 哪些分类是展开的。默认全收起 —— 紧凑视图的意义就是先看到全貌。
       const [expanded, setExpanded] = React.useState({})
+      // 分类表的版本号。宿主改了分类表就让这个变,触发重新分组。
+      const [, bumpCategories] = React.useState(categoriesVersion)
+
+      // 订阅分类表变化:设置页改完分类,主面板要跟着换分组,不然用户
+      // 得手动刷新页面才能看到新分类。
+      React.useEffect(() => {
+        const fn = (v) => bumpCategories(v)
+        categoryListeners.add(fn)
+        return () => {
+          categoryListeners.delete(fn)
+        }
+      }, [])
+
+      // 自己也要拉一次分类表:用户可能直接进「Agent 记忆」而不经过选项界面,
+      // 那就永远拿不到宿主的分类表,只能一直用内置兜底。
+      React.useEffect(() => {
+        let alive = true
+        api('/settings/read')
+          .then((out) => {
+            if (alive && out && out.ok && out.categories !== undefined) setActiveCategories(out.categories)
+          })
+          .catch(() => {
+            // 拉不到就继续用兜底表,不影响记忆本身的读写
+          })
+        return () => {
+          alive = false
+        }
+      }, [])
 
       // 版本号:每次刷新递增,用来丢弃乱序返回的旧结果
       const seq = React.useRef(0)
@@ -1781,7 +2082,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                   'aria-expanded': open,
                 },
                 React.createElement('span', { className: 'gm-caret' }, open ? '▾' : '▸'),
-                React.createElement('span', { className: 'gm-grouptitle' }, t('cat.' + group.category)),
+                React.createElement('span', { className: 'gm-grouptitle' }, categoryLabel(resolveCategory(group.category), t)),
                 React.createElement('span', { className: 'gm-badge' }, t('group.count', { n: group.rows.length })),
                 group.locked > 0
                   ? React.createElement('span', { className: 'gm-badge locked' }, t('group.lockedCount', { n: group.locked }))

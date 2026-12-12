@@ -11,7 +11,7 @@
  * @module @xeraph627/dsh-global-memory/http
  */
 
-import { CATEGORIES, condenseForMemory, extractTextFromBlocks } from './pure.js'
+import { condenseForMemory, extractTextFromBlocks, normalizeCategory } from './pure.js'
 
 /**
  * 拒绝非本机请求。
@@ -97,11 +97,11 @@ export function textOfMessage(surfaceEvents, messageId) {
 /**
  * 校验一个分类,不合法就落回 other。客户端可能传任何东西进来。
  * @param {unknown} value 输入
+ * @param {Array<{ name: string, label: string }>|string[]} [allowed] 当前分类表
  * @returns {string} 合法分类
  */
-export function safeCategory(value) {
-  const key = typeof value === 'string' ? value.trim().toLowerCase() : ''
-  return CATEGORIES.includes(key) ? key : 'other'
+export function safeCategory(value, allowed) {
+  return normalizeCategory(value, allowed)
 }
 
 /**

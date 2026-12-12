@@ -807,3 +807,77 @@ test('/organize/apply 失败时绝不处置 raw', async () => {
   const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
   assert.equal(after.rows.length, 1, '整理失败时 raw 必须原样保留')
 })
+
+// ---------- 可配置分类 ----------
+
+test('/settings/read 带回分类表', async () => {
+  const { routes } = await boot({
+    settingsValue: { categories: [{ name: 'persona', label: '人设' }] },
+  })
+  const body = JSON.parse((await call(routes, '/dsh-global-memory-api/settings/read')).text)
+  assert.equal(body.ok, true)
+  assert.ok(Array.isArray(body.categories), '要带回分类表')
+  const names = body.categories.map((c) => c.name)
+  assert.ok(names.includes('persona'), '自定义分类要在')
+  assert.ok(names.includes('other'), '兜底分类要自动补上')
+})
+
+test('/settings/read 没配分类时给内置表', async () => {
+  const { routes } = await boot()
+  const body = JSON.parse((await call(routes, '/dsh-global-memory-api/settings/read')).text)
+  const names = body.categories.map((c) => c.name)
+  assert.deepEqual(names, ['user', 'project', 'rule', 'fact', 'meme', 'other'], '默认用内置表')
+})
+
+test('/settings/write 能改分类表和 allowNewCategories', async () => {
+  const { routes, mutateCalls } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: {
+      patch: {
+        categories: [{ name: 'persona', label: '人设' }],
+        allowNewCategories: true,
+      },
+    },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.editable.allowNewCategories, true)
+
+  const ops = mutateCalls[0].ops
+  const byKey = Object.fromEntries(ops.map((op) => [op.path[0], op.value]))
+  assert.equal(byKey.allowNewCategories, true)
+  assert.ok(Array.isArray(byKey.categories), '分类表要以数组形式写进配置')
+  assert.ok(byKey.categories.some((c) => c.name === 'persona'))
+  assert.ok(byKey.categories.some((c) => c.name === 'other'), '存之前要补上兜底分类')
+})
+
+test('/settings/write 传空分类表 = 回到内置表', async () => {
+  const { routes, mutateCalls } = await boot()
+  await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { categories: [] } },
+  })
+  const byKey = Object.fromEntries(mutateCalls[0].ops.map((op) => [op.path[0], op.value]))
+  assert.deepEqual(byKey.categories, [], '空数组原样存,表示用内置表')
+})
+
+test('/remember 的分类也按当前分类表归一', async () => {
+  const { routes } = await boot({
+    settingsValue: { categories: [{ name: 'persona', label: '人设' }] },
+  })
+  // 表内分类
+  const a = await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '人设一条', category: 'persona', sessionId: 's1', messageId: 'm1' },
+  })
+  assert.equal(a.status, 200)
+  assert.equal(JSON.parse(a.text).category, 'persona')
+
+  // 表外分类归兜底
+  const b = await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '别的一条', category: 'project', sessionId: 's1', messageId: 'm2' },
+  })
+  assert.equal(JSON.parse(b.text).category, 'other')
+})

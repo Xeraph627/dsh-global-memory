@@ -20,11 +20,16 @@ export const MAX_HINT_CHARS = 200
 export const DEDUPE_THRESHOLD = 0.9
 
 /**
- * 合法分类白名单。分类只用来分桶展示,不参与检索权重。
- * 用户可以在设置页改条目的分类,但类别本身保持有限,避免标签碎片化。
+ * 内置分类表。**这是默认值,不是硬约束** —— 用户可以在插件配置里
+ * 覆盖成自己的分类,`categories` 配置项就是干这个的。
+ *
+ * 保留一份内置表的理由:升级时不至于让老用户的记忆突然全变「其它」,
+ * 而且大多数人根本不需要改。
+ *
+ * 分类只用来分桶展示和注入时的分块裁剪,不参与检索权重。
  */
 export const CATEGORIES = [
-  'user',      // 关于主人:偏好、习惯、称呼、禁忌
+  'user',      // 关于用户:偏好、习惯、称呼、禁忌
   'project',   // 项目与环境:路径、命令、架构决定
   'rule',      // 长期规则:怎么说、怎么做、别做什么
   'fact',      // 事实:人物、事件、日期、结论
@@ -32,9 +37,14 @@ export const CATEGORIES = [
   'other',     // 兜底
 ]
 
-/** 分类的展示名(中文),只在插件内部兜底用,正式文案走 locale。 */
+/**
+ * 内置分类的展示名。用户自定义分类时,展示名跟着配置走。
+ *
+ * `user` 叫「关于用户」而不是「关于主人」:不是每个用户都把 Agent 当
+ * 仆人使,有人是同事、有人是助理、有人只是聊天。称呼得留出余地。
+ */
 export const CATEGORY_LABELS = {
-  user: '关于主人',
+  user: '关于用户',
   project: '项目与环境',
   rule: '长期规则',
   fact: '事实',
@@ -42,15 +52,95 @@ export const CATEGORY_LABELS = {
   other: '其它',
 }
 
+/** 兜底分类名。任何认不出的分类都落到这里,它必须永远存在。 */
+export const FALLBACK_CATEGORY = 'other'
+
+/** 分类名的合法形状:小写字母开头,允许字母数字和 - _。 */
+export const CATEGORY_NAME_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/
+
+/**
+ * 校验并规整一个分类名。
+ * @param {unknown} value 原始分类名
+ * @returns {string|null} 合法就返回规整后的名字,不合法返回 null
+ */
+export function sanitizeCategoryName(value) {
+  if (typeof value !== 'string') return null
+  const key = value.trim().toLowerCase()
+  return CATEGORY_NAME_PATTERN.test(key) ? key : null
+}
+
+/**
+ * 把用户配置的分类表归一化成 `[{ name, label }]`。
+ *
+ * 规则:
+ * - 认不出形状的项直接丢掉;
+ * - 名字重复的保留第一个;
+ * - 兜底分类 `other` 一定在,缺了就补到末尾 —— 没有它,认不出的分类
+ *   就没有落脚点,会一路变成 undefined 到处漏。
+ *
+ * @param {unknown} input 配置里给的分类表
+ * @returns {Array<{ name: string, label: string }>} 归一化后的分类表
+ */
+export function normalizeCategoryList(input) {
+  /** @type {Array<{ name: string, label: string }>} */
+  const out = []
+  const seen = new Set()
+
+  const push = (name, label) => {
+    const key = sanitizeCategoryName(name)
+    if (key === null || seen.has(key)) return
+    seen.add(key)
+    const text = typeof label === 'string' && label.trim() !== '' ? label.trim().slice(0, 32) : ''
+    out.push({ name: key, label: text || CATEGORY_LABELS[key] || key })
+  }
+
+  // 支持两种写法:纯字符串数组,或者 { name, label } 数组
+  if (Array.isArray(input)) {
+    for (const item of input) {
+      if (typeof item === 'string') push(item, '')
+      else if (item && typeof item === 'object') push(item.name, item.label)
+    }
+  }
+
+  if (out.length === 0) {
+    // 没配或者配了个空的:回落到内置表,别让用户因为写错配置就丢光分类
+    for (const name of CATEGORIES) out.push({ name, label: CATEGORY_LABELS[name] || name })
+    return out
+  }
+
+  if (!seen.has(FALLBACK_CATEGORY)) {
+    out.push({ name: FALLBACK_CATEGORY, label: CATEGORY_LABELS[FALLBACK_CATEGORY] })
+  }
+  return out
+}
+
+/**
+ * 把分类表压成名字数组,给「白名单校验」用。
+ * @param {Array<{ name: string }>} list 分类表
+ * @returns {string[]} 分类名
+ */
+export function categoryNames(list) {
+  return (Array.isArray(list) ? list : []).map((c) => c.name)
+}
+
 /**
  * 把任意输入规整成一个合法分类。
+ *
  * @param {unknown} value 原始输入
+ * @param {Array<{ name: string }>|string[]} [allowed] 允许的分类表。
+ *   不传就用内置表 —— 保持向后兼容,老的调用点不用改。
  * @returns {string} 白名单内的分类,兜底 `other`
  */
-export function normalizeCategory(value) {
-  if (typeof value !== 'string') return 'other'
+export function normalizeCategory(value, allowed) {
+  if (typeof value !== 'string') return FALLBACK_CATEGORY
   const key = value.trim().toLowerCase()
-  return CATEGORIES.includes(key) ? key : 'other'
+  if (key === '') return FALLBACK_CATEGORY
+
+  const list = Array.isArray(allowed) && allowed.length > 0
+    ? allowed.map((c) => (typeof c === 'string' ? c : c && c.name)).filter((n) => typeof n === 'string')
+    : CATEGORIES
+
+  return list.includes(key) ? key : FALLBACK_CATEGORY
 }
 
 /**

@@ -22,8 +22,11 @@ import {
   CATEGORY_LABELS,
   DEFAULT_MAX_WRITES_PER_TURN,
   MAX_HINT_CHARS,
+  categoryNames,
+  normalizeCategoryList,
   renderHint,
   renderMemoryBlock,
+  sanitizeCategoryName,
 } from './src/pure.js'
 import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
 import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
@@ -33,7 +36,7 @@ import {
   parseOrganizeResult,
   reapplyLocked,
   sortByCategory,
-  ORGANIZE_SYSTEM_PROMPT,
+  buildOrganizePrompt,
 } from './src/organize.js'
 import { parseLegacyMemory } from './src/import.js'
 import { MemoryStore, REJECT, WriteLimiter } from './src/store.js'
@@ -124,6 +127,24 @@ export const Config = z.object({
     .description(
       'AI 整理成功之后,那些已被整理进正式条目的「待整理」流水怎么处理。archive = 收进归档(可找回,默认);keep = 原样保留;delete = 删除(不可恢复)。',
     ),
+  categories: z
+    .array(z.any())
+    .default([])
+    .volatile()
+    .description(
+      '记忆分类表。留空 = 用内置的六个(user / project / rule / fact / meme / other)。' +
+        '想改就整份写出来,可以只写名字(如 "persona"),也可以写 { name, label } 指定展示名。' +
+        '兜底分类 other 会自动补上,不用自己加。改完之后已有条目不会自动迁移 —— ' +
+        '不在新表里的分类会显示成兜底,可以在界面上逐条改。',
+    ),
+  allowNewCategories: z
+    .boolean()
+    .default(false)
+    .volatile()
+    .description(
+      '允许 AI 在写入时使用分类表里没有的新分类名。关着(默认)时,表外的分类会被归到 other。' +
+        '开着更灵活,但分类可能慢慢碎片化 —— 同一个意思被写成好几个名字。',
+    ),
 })
 
 /**
@@ -194,6 +215,9 @@ export function readConfig(config) {
       const v = get('organizedRawDisposition')
       return v === 'keep' || v === 'delete' ? v : 'archive'
     })(),
+    // 分类表。归一化在这里做一次,后面各处直接读 cfg.categories。
+    categories: normalizeCategoryList(get('categories')),
+    allowNewCategories: get('allowNewCategories') === true,
   }
 }
 
@@ -253,6 +277,9 @@ export function apply(ctx, config) {
       store = new MemoryStore({
         domain,
         tables: { raw: RAW_TABLE, organized: ORGANIZED_TABLE, archive: ARCHIVE_TABLE },
+        // 传函数而不是数组:分类能在设置页运行时改,store 每次校验都读当前值。
+        categories: () => cfg.categories,
+        allowNewCategories: () => cfg.allowNewCategories,
       })
       storeError = ''
       logger.info?.(`[${name}] 记忆库已打开 (${DOMAIN_NAME})`)
@@ -313,8 +340,15 @@ export function apply(ctx, config) {
         text: { type: 'string', description: '要记住的正文。一句完整的话,200 字以内最佳(硬上限 2000)。' },
         category: {
           type: 'string',
-          description: `分类,可选:${CATEGORIES.join(' / ')}。不填按 other 处理。`,
-          enum: CATEGORIES,
+          // 分类表可以在设置页改,所以描述和枚举都按当前配置生成。
+          // 用 getter 而不是快照:工具注册后配置仍可能变,冻结住会给出过时的枚举。
+          get description() {
+            const names = categoryNames(cfg.categories)
+            return `分类,可选:${names.join(' / ')}。不填按 ${'other'} 处理。`
+          },
+          get enum() {
+            return categoryNames(cfg.categories)
+          },
         },
       },
       output: {
@@ -368,8 +402,13 @@ export function apply(ctx, config) {
         text: { type: 'string', description: '关键词,空格分隔多个且要求全部命中。留空则按分类全列。' },
         category: {
           type: 'string',
-          description: `只看某个分类:${CATEGORIES.join(' / ')}。可选。`,
-          enum: CATEGORIES,
+          // 同样跟着配置走
+          get description() {
+            return `只看某个分类:${categoryNames(cfg.categories).join(' / ')}。可选。`
+          },
+          get enum() {
+            return categoryNames(cfg.categories)
+          },
         },
         scope: {
           type: 'string',
@@ -558,7 +597,7 @@ export function apply(ctx, config) {
     const s = await needStore()
     const result = await s.write({
       text: input.text,
-      category: safeCategory(input.category),
+      category: safeCategory(input.category, cfg.categories),
       origin: 'user',
       into: 'organized',
       sessionId: input.sessionId,
@@ -573,7 +612,9 @@ export function apply(ctx, config) {
         message: explainReject(result.reason, result.detail),
       }
     }
-    return { ok: true, id: result.id, text: result.entry.text }
+    // 把分类也带回去:用户可能选了一个不在当前分类表里的分类,结果被归到
+    // 兜底了 —— 界面得能看出来,而不是以为存进了他选的那一类。
+    return { ok: true, id: result.id, text: result.entry.text, category: result.entry.category }
   }
 
   /**
@@ -620,6 +661,7 @@ export function apply(ctx, config) {
       raw,
       instruction: options.instruction,
       budgetChars: options.budgetChars,
+      categories: cfg.categories,
     })
 
     let text = ''
@@ -628,7 +670,7 @@ export function apply(ctx, config) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: ORGANIZE_SYSTEM_PROMPT,
+        system: buildOrganizePrompt(cfg.categories),
         messages: [{ role: 'user', content: [{ type: 'text', text: input.text }] }],
         // 整理是加工不是创作,温度压低,让「不许编造」那条约束更容易守住。
         temperature: 0.2,
@@ -652,7 +694,7 @@ export function apply(ctx, config) {
       return { ok: false, error: 'empty-reply', message: '模型没有返回内容,稍后再试' }
     }
 
-    const parsed = parseOrganizeResult(text)
+    const parsed = parseOrganizeResult(text, cfg.categories)
     if (!parsed.ok) {
       return {
         ok: false,
@@ -662,15 +704,15 @@ export function apply(ctx, config) {
     }
 
     // 用户亲手锁定的条目一律补回来 —— 整理了也不能动它们。
-    const locked = reapplyLocked(parsed.entries, current)
-    const draft = sortByCategory(locked.entries)
+    const locked = reapplyLocked(parsed.entries, current, cfg.categories)
+    const draft = sortByCategory(locked.entries, cfg.categories)
 
     return {
       ok: true,
       draft,
       meta: {
         // 草稿只是预览,真正落盘走 /organize/apply
-        diff: diffOrganize(draft, current),
+        diff: diffOrganize(draft, current, cfg.categories),
         restoredLocked: locked.restored,
         includedRaw: input.includedRaw,
         droppedRaw: input.droppedRaw,
@@ -795,7 +837,7 @@ export function apply(ctx, config) {
           if (id === '') return { status: 400, body: { ok: false, error: 'missing-id' } }
           const patch = {}
           if (typeof body?.text === 'string') patch.text = body.text
-          if (typeof body?.category === 'string') patch.category = safeCategory(body.category)
+          if (typeof body?.category === 'string') patch.category = safeCategory(body.category, cfg.categories)
           const r = await s.updateEntry(id, patch)
           return { status: r.ok ? 200 : 404, body: r }
         }),
@@ -849,10 +891,11 @@ export function apply(ctx, config) {
           const cleaned = sortByCategory(
             entries.map((e) => ({
               text: typeof e?.text === 'string' ? e.text : '',
-              category: safeCategory(e?.category),
+              category: safeCategory(e?.category, cfg.categories),
             })),
+            cfg.categories,
           )
-          const locked = reapplyLocked(cleaned, current)
+          const locked = reapplyLocked(cleaned, current, cfg.categories)
 
           const result = await s.replaceOrganized(locked.entries, {
             by: 'user',
@@ -899,11 +942,15 @@ export function apply(ctx, config) {
     const EDITABLE = {
       autoMemory: (v) => v === true,
       hintEnabled: (v) => v === true,
+      allowNewCategories: (v) => v === true,
       injectBudgetChars: (v) => Math.max(200, Math.min(20000, Math.floor(Number(v) || 0) || 4000)),
       maxWritesPerTurn: (v) => Math.max(1, Math.min(20, Math.floor(Number(v) || 0) || DEFAULT_MAX_WRITES_PER_TURN)),
       organizedRawDisposition: (v) => (v === 'keep' || v === 'delete' ? v : 'archive'),
       organizeModel: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
       organizeProvider: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
+      // 分类表:归一化之后再存,别把脏数据写进配置文件。
+      // 传空数组表示「回到内置表」,存成 [] 让配置里保持干净。
+      categories: (v) => (Array.isArray(v) && v.length > 0 ? normalizeCategoryList(v) : []),
     }
 
     /**
@@ -932,6 +979,7 @@ export function apply(ctx, config) {
     const editableSnapshot = () => ({
       autoMemory: cfg.autoMemory,
       hintEnabled: cfg.hintEnabled,
+      allowNewCategories: cfg.allowNewCategories,
       injectBudgetChars: cfg.injectBudgetChars,
       maxWritesPerTurn: cfg.maxWritesPerTurn,
       organizedRawDisposition: cfg.organizedRawDisposition,
@@ -952,6 +1000,8 @@ export function apply(ctx, config) {
               // 可改项
               editable: editableSnapshot(),
               revision: readRevision().revision,
+              // 分类表单独给:它是个数组,和标量开关混在一起前端不好处理
+              categories: cfg.categories,
               // 只读项:界面只展示,不给改
               locked: {
                 allowLanAccess: cfg.allowLanAccess,
@@ -1006,6 +1056,8 @@ export function apply(ctx, config) {
               ok: true,
               refreshed,
               editable: editableSnapshot(),
+              // 分类表也可能被改过,跟着回传,前端好更新分组
+              categories: cfg.categories,
               // 写完必须回传新 revision:下一次保存要用它,否则乐观锁必冲突
               revision: readRevision().revision,
             },
@@ -1144,7 +1196,7 @@ export function apply(ctx, config) {
           const result = await s.writeMany(
             entries.map((e) => ({
               text: typeof e?.text === 'string' ? e.text : '',
-              category: safeCategory(e?.category),
+              category: safeCategory(e?.category, cfg.categories),
             })),
             { into: 'raw', origin: 'import' },
           )

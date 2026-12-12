@@ -11,6 +11,23 @@ function makeStore(now = () => 1_700_000_000_000) {
   return { store: new MemoryStore({ domain, tables: TABLES, now }), domain }
 }
 
+/**
+ * 造一个带自定义分类表的 store。
+ * @param {Array<{ name: string, label: string }>} categories 分类表
+ * @param {{ allowNew?: boolean, now?: () => number }} [opts]
+ */
+function makeStoreWithCategories(categories, opts = {}) {
+  const domain = makeDomain()
+  const store = new MemoryStore({
+    domain,
+    tables: TABLES,
+    now: opts.now || (() => 1_700_000_000_000),
+    categories: () => categories,
+    allowNewCategories: () => opts.allowNew === true,
+  })
+  return { store, domain }
+}
+
 test('write 默认进 raw,字段齐全', async () => {
   const { store } = makeStore()
   const r = await store.write({ text: '主人喜欢吃大白饭', category: 'user', sessionId: 's1', profile: 'web' })
@@ -367,4 +384,86 @@ test('disposeRawAfterOrganize 只动 raw,不碰 organized', async () => {
   assert.equal(store.raw.size, 0)
   assert.equal(store.organized.size, 1, '正式条目不受影响')
   assert.equal(store.listOrganized()[0].text, '正式一')
+})
+
+// ---------- 可配置分类 ----------
+
+test('自定义分类表:表内的分类原样存,表外的归兜底', async () => {
+  const { store } = makeStoreWithCategories([
+    { name: 'persona', label: '人设' },
+    { name: 'other', label: '其它' },
+  ])
+  const a = await store.write({ text: '第一条', category: 'persona' })
+  assert.equal(a.ok, true)
+  assert.equal(a.entry.category, 'persona', '表内分类要保留')
+
+  const b = await store.write({ text: '第二条', category: 'user' })
+  assert.equal(b.ok, true)
+  assert.equal(b.entry.category, 'other', '表外的分类要归兜底')
+})
+
+test('allowNewCategories 开着时,形状合法的新分类名被接受', async () => {
+  const { store } = makeStoreWithCategories(
+    [{ name: 'other', label: '其它' }],
+    { allowNew: true },
+  )
+  const r = await store.write({ text: '一条新分类的记忆', category: 'persona' })
+  assert.equal(r.ok, true)
+  assert.equal(r.entry.category, 'persona', '开着就该接受新名字')
+})
+
+test('allowNewCategories 开着也不接受垃圾分类名', async () => {
+  // 允许新名字不等于允许任何东西:空白、超长、带特殊符号的名字
+  // 会让界面分组和注入一起坏掉,必须挡住。
+  const { store } = makeStoreWithCategories([{ name: 'other', label: '其它' }], { allowNew: true })
+  const bads = ['', '   ', '中文分类', 'a'.repeat(50), 'has space', 'UPPER-ok']
+  for (let i = 0; i < bads.length; i++) {
+    const bad = bads[i]
+    // 正文加序号:不加的话重复正文会被去重挡掉,测不到分类
+    const r = await store.write({ text: `第 ${i} 条正文`, category: bad })
+    assert.equal(r.ok, true, `正文本身合法,写还是要成功(${JSON.stringify(bad)})`)
+    if (bad === 'UPPER-ok') {
+      // 大小写归一后是合法的,应该被接受
+      assert.equal(r.entry.category, 'upper-ok')
+    } else {
+      assert.equal(r.entry.category, 'other', `${JSON.stringify(bad)} 该归兜底`)
+    }
+  }
+})
+
+test('allowNewCategories 关着时,新分类名一律归兜底', async () => {
+  const { store } = makeStoreWithCategories([{ name: 'other', label: '其它' }], { allowNew: false })
+  const r = await store.write({ text: '一条记忆', category: 'persona' })
+  assert.equal(r.entry.category, 'other')
+})
+
+test('分类表可以在运行时换,store 立刻用新的', async () => {
+  // 这是「界面改完分类,写入立刻按新表校验」的保证。
+  let table = [{ name: 'a', label: 'A' }, { name: 'other', label: '其它' }]
+  const domain = makeDomain()
+  const store = new MemoryStore({ domain, tables: TABLES, categories: () => table })
+
+  assert.equal((await store.write({ text: '第一条', category: 'a' })).entry.category, 'a')
+  assert.equal((await store.write({ text: '第二条', category: 'b' })).entry.category, 'other', 'b 还不在表里')
+
+  table = [{ name: 'a', label: 'A' }, { name: 'b', label: 'B' }, { name: 'other', label: '其它' }]
+  assert.equal((await store.write({ text: '第三条', category: 'b' })).entry.category, 'b', '换表之后 b 就合法了')
+})
+
+test('list 的 category 过滤也按当前分类表归一', async () => {
+  const { store } = makeStoreWithCategories([
+    { name: 'persona', label: '人设' },
+    { name: 'other', label: '其它' },
+  ])
+  await store.write({ text: '人设一条', category: 'persona' })
+  await store.write({ text: '别的一条', category: 'project' }) // 表外 → other
+
+  const hit = store.search({ scope: 'raw', category: 'persona' })
+  assert.equal(hit.rows.length, 1)
+  assert.equal(hit.rows[0].category, 'persona')
+
+  // 用一个不在表里的分类名查:归到兜底,应该查到那条 other
+  const miss = store.search({ scope: 'raw', category: 'project' })
+  assert.equal(miss.rows.length, 1)
+  assert.equal(miss.rows[0].category, 'other')
 })

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 
 import {
   buildOrganizeInput,
+  buildOrganizePrompt,
   parseOrganizeResult,
   extractJsonArray,
   diffOrganize,
@@ -131,4 +132,52 @@ test('sortByCategory 按固定分类顺序分组', () => {
 test('sortByCategory 丢掉空正文条目', () => {
   const out = sortByCategory([{ text: '好的' }, { text: '  ' }, { text: '' }])
   assert.equal(out.length, 1)
+})
+
+// ---------- 可配置分类 ----------
+
+test('buildOrganizePrompt 把自定义分类写进提示词', () => {
+  const prompt = buildOrganizePrompt([
+    { name: 'persona', label: '人设' },
+    { name: 'other', label: '其它' },
+  ])
+  assert.ok(prompt.includes('persona(人设)'), '自定义分类要出现在提示词里')
+  assert.ok(prompt.includes('other'), '兜底分类也要在')
+  assert.ok(!prompt.includes('user(关于用户本人)'), '不该再列内置分类')
+})
+
+test('buildOrganizePrompt 不传分类表时用内置的', () => {
+  const prompt = buildOrganizePrompt()
+  assert.ok(prompt.includes('user'), '没配置就用内置表')
+  assert.ok(prompt.includes('meme'))
+})
+
+test('parseOrganizeResult 按传入的分类表校验', () => {
+  const custom = [{ name: 'persona', label: '人设' }, { name: 'other', label: '其它' }]
+  const out = parseOrganizeResult(
+    JSON.stringify([{ category: 'persona', text: '一条人设' }, { category: 'user', text: '一条用户信息' }]),
+    custom,
+  )
+  assert.equal(out.ok, true)
+  assert.equal(out.entries[0].category, 'persona', '表内分类保留')
+  assert.equal(out.entries[1].category, 'other', '表外分类归兜底')
+})
+
+test('sortByCategory 按自定义分类表的顺序排', () => {
+  const custom = [
+    { name: 'persona', label: '人设' },
+    { name: 'project', label: '项目' },
+    { name: 'other', label: '其它' },
+  ]
+  const sorted = sortByCategory(
+    [{ category: 'project', text: 'b' }, { category: 'persona', text: 'a' }],
+    custom,
+  )
+  assert.deepEqual(sorted.map((e) => e.text), ['a', 'b'], '按表里 persona 在前的顺序')
+})
+
+test('reapplyLocked 补回来的锁定条目也按自定义表归一', () => {
+  const custom = [{ name: 'persona', label: '人设' }, { name: 'other', label: '其它' }]
+  const out = reapplyLocked([], [{ text: '锁住的', category: 'persona', locked: true }], custom)
+  assert.equal(out.entries[0].category, 'persona')
 })

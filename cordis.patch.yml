@@ -39,3 +39,21 @@
         #   keep    = 原样保留。注意:下次整理会把它们再喂一遍
         #   delete  = 直接删除,不可恢复
         organizedRawDisposition: archive
+        # 记忆分类表。留空 = 用内置的六个:
+        #   user(关于用户) / project(项目与环境) / rule(长期规则)
+        #   / fact(事实) / meme(梗与名场面) / other(其它)
+        # 想改就整份写出来,两种写法都行:
+        #   categories:
+        #     - persona
+        #     - project
+        # 或者带展示名:
+        #   categories:
+        #     - { name: persona, label: 人设 }
+        # 兜底分类 other 会自动补上,不用自己加。
+        # 注意:改完之后已有条目不会自动迁移 —— 不在新表里的分类会显示成
+        # 「其它」,可以在界面上逐条改。
+        categories: []
+        # 允许 AI 在写入时使用分类表里没有的新分类名。
+        # 关着(默认)时,表外的分类会被归到 other。开着更灵活,但分类可能
+        # 慢慢碎片化 —— 同一个意思被写成好几个名字。
+        allowNewCategories: false
