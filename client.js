@@ -685,6 +685,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [busy, setBusy] = React.useState(false)
       const [err, setErr] = React.useState('')
 
+      // 分类表是异步来的:卡片先挂载时可能还没有自定义分类,`person` 会被
+      // 当成表外的归到 other,然后就一直显示错的。表一到就重新对齐一次。
+      React.useEffect(() => {
+        setCategory(resolveCategory(row.category).name)
+      }, [categoriesVersion, row.category])
+
       const save = async () => {
         setBusy(true)
         setErr('')
@@ -722,7 +728,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         React.createElement(
           'div',
           { className: 'gm-meta' },
-          React.createElement('span', { className: 'gm-badge' }, t('cat.' + category)),
+          React.createElement('span', { className: 'gm-badge' }, categoryLabel(resolveCategory(category), t)),
           timeText ? React.createElement('span', null, timeText) : null,
           React.createElement('span', null, originText),
           row.locked ? React.createElement('span', { className: 'gm-badge locked' }, t('panel.locked')) : null,

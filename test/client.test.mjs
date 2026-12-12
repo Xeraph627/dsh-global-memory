@@ -1640,3 +1640,109 @@ test('主面板按宿主给的分类表分组', async () => {
   // 表外分类(project)不能凭空消失,要并到兜底组
   assert.ok(text.includes('其它'), '表外分类要并到兜底组,不能丢')
 })
+test('卡片上的分类标签用展示名,不显示原始 key', async () => {
+  // 这是实际踩到的 bug:自定义分类在卡片上显示成 cat.person。
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) {
+        return jsonResponse(200, {
+          ok: true, ns: 'global-memory', revision: 0,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'person', label: 'AI 的拟人形象' }, { name: 'other', label: '其它' }],
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: [],
+        })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: '1', text: '一条人设', category: 'person', createdAt: 1, origin: 'agent' }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+  const tree = React.render(section.Component({ close() {} }))
+
+  // 展开分类组,让卡片露出来
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) {
+    await head.props.onClick()
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(!text.includes('cat.person'), '不该把原始 key 显示出来')
+  assert.ok(text.includes('AI 的拟人形象'), '要显示分类表里的展示名')
+})
+
+test('卡片上的分类在分类表加载后跟着修正', async () => {
+  // 分类表是异步来的。先渲染、后拿到表,卡片不能一直显示旧的兜底分类。
+  let releaseSettings
+  const settingsGate = new Promise((resolve) => { releaseSettings = resolve })
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) {
+        await settingsGate
+        return jsonResponse(200, {
+          ok: true, ns: 'global-memory', revision: 0,
+          editable: {
+            autoMemory: false, hintEnabled: false, allowNewCategories: false,
+            injectBudgetChars: 4000, maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive', organizeModel: '', organizeProvider: '',
+          },
+          categories: [{ name: 'person', label: 'AI 的拟人形象' }, { name: 'other', label: '其它' }],
+          locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+          nextSessionOnly: [],
+        })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: '1', text: '一条人设', category: 'person', createdAt: 1 }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 还没拿到分类表:此时 person 只能归到兜底
+  let tree = React.render(section.Component({ close() {} }))
+  let head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) {
+    await head.props.onClick()
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  assert.ok(textOf(React.render(section.Component({ close() {} }))).includes('其它'), '表还没到,先归兜底')
+
+  // 放行分类表
+  releaseSettings()
+  await new Promise((r) => setTimeout(r, 30))
+
+  tree = React.render(section.Component({ close() {} }))
+  head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head && !textOf(tree).includes('一条人设')) {
+    await head.props.onClick()
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  const after = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(after.includes('AI 的拟人形象'), '表到了之后要显示正确的分类')
+  assert.ok(!after.includes('cat.person'), '任何时候都不该露出原始 key')
+})
