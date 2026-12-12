@@ -358,6 +358,36 @@ export class MemoryStore {
   }
 
   /**
+   * 彻底删除一条记忆。**不可恢复。**
+   *
+   * 三张表都找一遍:归档页要能删归档条目,但同一个入口删 organized / raw
+   * 也说得通,分开做两套没有意义。
+   *
+   * 为什么不在这里留一份副本:删除的语义就是「我不要了」。偷偷留一份
+   * 会让用户以为删干净了,那是更坏的结果。想要后悔药就用归档,别用删除。
+   *
+   * @param {string} id 条目 id
+   * @returns {Promise<{ ok: boolean, reason?: string, entry?: object, from?: string }>}
+   */
+  async deleteEntry(id) {
+    const key = String(id || '')
+    if (key === '') return { ok: false, reason: 'missing-id' }
+
+    const tables = [
+      ['organized', this.organized],
+      ['raw', this.raw],
+      ['archive', this.archive],
+    ]
+    for (const [label, table] of tables) {
+      const found = table.get(key)
+      if (found === undefined) continue
+      await table.delete(key)
+      return { ok: true, entry: found, from: label }
+    }
+    return { ok: false, reason: 'not-found' }
+  }
+
+  /**
    * 更新一条 organized 条目(用户手改正文/分类走这条)。
    * 手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
    *

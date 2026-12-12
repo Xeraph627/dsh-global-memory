@@ -467,3 +467,79 @@ test('list 的 category 过滤也按当前分类表归一', async () => {
   assert.equal(miss.rows.length, 1)
   assert.equal(miss.rows[0].category, 'other')
 })
+// ---------- 锁定 / 解锁 / 删除 ----------
+
+test('updateEntry 能锁定和解除锁定', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '一条记忆', category: 'user', into: 'organized' })
+  assert.equal(w.entry.locked, undefined, '默认不带 locked')
+
+  const locked = await store.updateEntry(w.id, { locked: true })
+  assert.equal(locked.ok, true)
+  assert.equal(locked.entry.locked, true)
+
+  // 关键:解锁要真的能解掉。传 false 而不是省略字段。
+  const unlocked = await store.updateEntry(w.id, { locked: false })
+  assert.equal(unlocked.ok, true)
+  assert.equal(unlocked.entry.locked, false)
+  assert.equal(store.listOrganized()[0].locked, false, '落盘之后也是解锁状态')
+})
+
+test('解锁只改 locked,不会顺手把正文标成用户手改', async () => {
+  // updateEntry 的语义:改正文/分类会自动加锁(用户手改过)。但单纯
+  // 解锁不该触发那条规则,否则解锁永远解不掉。
+  const { store } = makeStore()
+  const w = await store.write({ text: '一条记忆', category: 'user', into: 'organized' })
+  await store.updateEntry(w.id, { locked: false })
+  assert.equal(store.listOrganized()[0].locked, false)
+})
+
+test('deleteEntry 能删掉 organized 条目', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '要删掉的', category: 'user', into: 'organized' })
+  const r = await store.deleteEntry(w.id)
+  assert.equal(r.ok, true)
+  assert.equal(r.from, 'organized')
+  assert.equal(store.listOrganized().length, 0, '真的从表里没了')
+})
+
+test('deleteEntry 能删掉归档条目', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '先归档再删', category: 'user', into: 'organized' })
+  await store.archiveEntry(w.id)
+  assert.equal([...store.archive.entries()].length, 1)
+
+  const r = await store.deleteEntry(w.id)
+  assert.equal(r.ok, true)
+  assert.equal(r.from, 'archive')
+  assert.equal([...store.archive.entries()].length, 0, '归档表也空了')
+})
+
+test('deleteEntry 能删掉 raw 流水', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '流水一条', category: 'user' })
+  const r = await store.deleteEntry(w.id)
+  assert.equal(r.ok, true)
+  assert.equal(r.from, 'raw')
+  assert.equal(store.listRaw().length, 0)
+})
+
+test('deleteEntry 不存在的 id 返回 not-found,不抛', async () => {
+  const { store } = makeStore()
+  const r = await store.deleteEntry('nope')
+  assert.equal(r.ok, false)
+  assert.equal(r.reason, 'not-found')
+  const empty = await store.deleteEntry('')
+  assert.equal(empty.reason, 'missing-id')
+})
+
+test('删除是彻底的:三张表都不留副本', async () => {
+  // 删除的语义就是「我不要了」。偷偷留一份会让用户以为删干净了。
+  const { store } = makeStore()
+  const w = await store.write({ text: '彻底删掉', category: 'user', into: 'organized' })
+  await store.deleteEntry(w.id)
+  assert.equal(store.listOrganized().length, 0)
+  assert.equal(store.listRaw().length, 0)
+  assert.equal([...store.archive.entries()].length, 0)
+  assert.equal(store.organized.get(w.id), undefined)
+})

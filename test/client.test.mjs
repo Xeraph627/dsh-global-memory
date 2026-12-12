@@ -1746,3 +1746,189 @@ test('卡片上的分类在分类表加载后跟着修正', async () => {
   assert.ok(after.includes('AI 的拟人形象'), '表到了之后要显示正确的分类')
   assert.ok(!after.includes('cat.person'), '任何时候都不该露出原始 key')
 })
+// ---------- 锁定 / 解锁 / 删除 ----------
+
+test('卡片:能锁定和解锁,解锁传的是 false', async () => {
+  const updates = []
+  let locked = false
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/update')) {
+        const body = JSON.parse(init.body)
+        updates.push(body)
+        locked = body.locked
+        return jsonResponse(200, { ok: true, entry: { id: '1', text: '一条记忆', category: 'user', locked } })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: '1', text: '一条记忆', category: 'user', createdAt: 1, locked }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  // 展开分类组
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+
+  tree = React.render(section.Component({ close() {} }))
+  const lockBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '锁定')[0]
+  assert.ok(lockBtn, '要有锁定按钮')
+  await lockBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(updates.length, 1)
+  assert.equal(updates[0].locked, true, '锁定时传 true')
+  assert.equal(updates[0].id, '1')
+
+  // 解锁
+  tree = React.render(section.Component({ close() {} }))
+  const unlockBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '解锁')[0]
+  assert.ok(unlockBtn, '锁住之后按钮要变成「解锁」')
+  await unlockBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(updates.length, 2)
+  assert.equal(updates[1].locked, false, '解锁必须显式传 false')
+})
+
+test('归档页:删除要二次确认,确认框里带正文摘要', async () => {
+  const deletes = []
+  let confirmText = ''
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/delete')) {
+        deletes.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, from: 'archive' })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'a1', text: '这是一条要删掉的归档记忆', category: 'user', createdAt: 1 }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+    confirmImpl: (msg) => { confirmText = msg; return true },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 切到归档页
+  let tree = React.render(section.Component({ close() {} }))
+  const archiveTab = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-tab') && textOf(n).trim() === '归档')[0]
+  assert.ok(archiveTab, '要有归档页签')
+  await archiveTab.props.onClick()
+  // 假 React 的 setState 不自动重渲染,也不自动跑 effect:
+  // 先 render 一次把新 effect 排进队列,再 flush 让它执行。
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 60))
+
+  tree = React.render(section.Component({ close() {} }))
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+
+  tree = React.render(section.Component({ close() {} }))
+  const delBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '删除')[0]
+  assert.ok(delBtn, '归档页要有删除按钮')
+  await delBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.ok(confirmText.includes('不可恢复'), '确认框要说明不可恢复')
+  assert.ok(confirmText.includes('要删掉的归档记忆'), '确认框要带正文摘要')
+  assert.equal(deletes.length, 1)
+  assert.equal(deletes[0].confirm, true, '要带 confirm 标记')
+})
+
+test('归档页:确认框点取消就不发删除请求', async () => {
+  const deletes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/delete')) { deletes.push(JSON.parse(init.body)); return jsonResponse(200, { ok: true }) }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'a1', text: '别删我', category: 'user', createdAt: 1 }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+    confirmImpl: () => false,
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const archiveTab = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-tab') && textOf(n).trim() === '归档')[0]
+  await archiveTab.props.onClick()
+  // 假 React 的 setState 不自动重渲染,也不自动跑 effect:
+  // 先 render 一次把新 effect 排进队列,再 flush 让它执行。
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 60))
+
+  tree = React.render(section.Component({ close() {} }))
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+
+  tree = React.render(section.Component({ close() {} }))
+  const delBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '删除')[0]
+  await delBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(deletes.length, 0, '取消之后不该发请求')
+})
+
+test('删除按钮只在归档页出现,正常条目页没有', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: '1', text: '正常条目', category: 'user', createdAt: 1 }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+
+  tree = React.render(section.Component({ close() {} }))
+  const delBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '删除')
+  assert.equal(delBtn.length, 0, '正常条目页不该有删除按钮,该走归档')
+})

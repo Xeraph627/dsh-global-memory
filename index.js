@@ -838,6 +838,10 @@ export function apply(ctx, config) {
           const patch = {}
           if (typeof body?.text === 'string') patch.text = body.text
           if (typeof body?.category === 'string') patch.category = safeCategory(body.category, cfg.categories)
+          // 锁定/解锁。注意要显式判断「传了这个字段」而不是看真假值 ——
+          // 解锁就是传 locked:false,按真假值判断会让解锁永远生效不了。
+          if (typeof body?.locked === 'boolean') patch.locked = body.locked
+          if (Object.keys(patch).length === 0) return { status: 400, body: { ok: false, error: 'empty-patch' } }
           const r = await s.updateEntry(id, patch)
           return { status: r.ok ? 200 : 404, body: r }
         }),
@@ -854,6 +858,24 @@ export function apply(ctx, config) {
           return { status: r.ok ? 200 : 404, body: r }
         }),
       `${name}: route/archive`,
+    )
+
+    // --- 彻底删除:不可恢复,界面必须先二次确认 ---
+    // 服务端不替界面做确认(它没法知道用户点了没),但要求调用方显式带上
+    // confirm:true —— 这样误发一个 {id} 的请求不会直接把记忆删掉。
+    ctx.effect(
+      () =>
+        route(webServer, '/delete', async (body) => {
+          if (body?.confirm !== true) {
+            return { status: 400, body: { ok: false, error: 'confirm-required' } }
+          }
+          const s = await needStore()
+          const id = typeof body?.id === 'string' ? body.id : ''
+          if (id === '') return { status: 400, body: { ok: false, error: 'missing-id' } }
+          const r = await s.deleteEntry(id)
+          return { status: r.ok ? 200 : 404, body: r }
+        }),
+      `${name}: route/delete`,
     )
 
     // --- AI 整理:第一步只生成草稿,绝不落盘 ---

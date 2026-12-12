@@ -881,3 +881,104 @@ test('/remember 的分类也按当前分类表归一', async () => {
   })
   assert.equal(JSON.parse(b.text).category, 'other')
 })
+// ---------- 锁定 / 解锁 / 删除 ----------
+
+test('/update 能锁定和解锁', async () => {
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '一条记忆', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+
+  const lock = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: w.id, locked: true },
+  })
+  assert.equal(lock.status, 200)
+  assert.equal(JSON.parse(lock.text).entry.locked, true)
+
+  const unlock = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: w.id, locked: false },
+  })
+  assert.equal(unlock.status, 200)
+  assert.equal(JSON.parse(unlock.text).entry.locked, false, '解锁要真的生效')
+})
+
+test('/update 没有可改字段时报 400', async () => {
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '一条记忆', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+  const out = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: w.id },
+  })
+  assert.equal(out.status, 400)
+  assert.equal(JSON.parse(out.text).error, 'empty-patch')
+})
+
+test('/delete 没带 confirm 时拒绝', async () => {
+  // 误发一个 {id} 的请求不该直接删掉记忆。
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '一条记忆', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+
+  const out = await call(routes, '/dsh-global-memory-api/delete', {
+    method: 'POST',
+    body: { id: w.id },
+  })
+  assert.equal(out.status, 400)
+  assert.equal(JSON.parse(out.text).error, 'confirm-required')
+
+  // 还在
+  const list = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.equal(list.rows.length, 1, '没确认就不该删')
+})
+
+test('/delete 带 confirm 才真删', async () => {
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '一条记忆', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+
+  const out = await call(routes, '/dsh-global-memory-api/delete', {
+    method: 'POST',
+    body: { id: w.id, confirm: true },
+  })
+  assert.equal(out.status, 200)
+
+  const list = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.equal(list.rows.length, 0)
+})
+
+test('/delete 能删归档条目', async () => {
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '先归档再删', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+  await call(routes, '/dsh-global-memory-api/archive', { method: 'POST', body: { id: w.id } })
+
+  const out = await call(routes, '/dsh-global-memory-api/delete', {
+    method: 'POST',
+    body: { id: w.id, confirm: true },
+  })
+  assert.equal(out.status, 200)
+
+  const list = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=archive')).text)
+  assert.equal(list.rows.length, 0)
+})
+
+test('/delete 不存在的 id 返回 404', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/delete', {
+    method: 'POST',
+    body: { id: 'nope', confirm: true },
+  })
+  assert.equal(out.status, 404)
+})

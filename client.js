@@ -213,6 +213,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-btn{font:inherit;font-size:12px;padding:4px 10px;border-radius:6px;cursor:pointer;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-btn:disabled{opacity:.5;cursor:default}',
       '.gm-btn.primary{border-color:var(--dsw-alias-brand-primary);color:var(--dsw-alias-brand-primary)}',
+      // 危险操作(删除)用红色描边。不填满底色:删除按钮不该比「保存」更抓眼。
+      '.gm-btn.danger{border-color:var(--dsw-alias-label-error, #d9534f);color:var(--dsw-alias-label-error, #d9534f)}',
+      '.gm-btn.danger:hover:not(:disabled){background:var(--dsw-alias-label-error, #d9534f);color:#fff;opacity:1}',
       '.gm-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
       '.gm-badge.locked{color:var(--dsw-alias-brand-primary)}',
       '.gm-err{margin:6px 0 0;color:var(--dsw-alias-label-error, #d9534f);font-size:12px}',
@@ -337,6 +340,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.save': '保存',
         'panel.cancel': '取消',
         'panel.edit': '编辑',
+        'panel.lock': '锁定',
+        'panel.unlock': '解锁',
+        'panel.lockHint': '锁住之后 AI 整理不会改动这条',
+        'panel.unlockHint': '解锁之后这条归 AI 整理管,下次整理可能改写甚至删掉它',
+        'panel.delete': '删除',
+        'panel.confirmDelete': '彻底删除这条记忆?不可恢复。\n\n{text}',
+        'panel.errDelete': '删除失败:{msg}',
         'panel.archive': '归档',
         'panel.loading': '读取中…',
         'panel.errLoad': '读取失败: {msg}',
@@ -493,6 +503,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.cancel': 'Cancel',
         'panel.edit': 'Edit',
         'panel.archive': 'Archive',
+        'panel.lock': 'Lock',
+        'panel.unlock': 'Unlock',
+        'panel.lockHint': 'Locked entries are never touched by AI organize',
+        'panel.unlockHint': 'Once unlocked, AI organize may rewrite or drop this entry',
+        'panel.delete': 'Delete',
+        'panel.confirmDelete': 'Permanently delete this memory? This cannot be undone.\n\n{text}',
+        'panel.errDelete': 'Delete failed: {msg}',
         'panel.loading': 'Loading…',
         'panel.errLoad': 'Load failed: {msg}',
         'panel.errSave': 'Save failed: {msg}',
@@ -691,6 +708,49 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         setCategory(resolveCategory(row.category).name)
       }, [categoriesVersion, row.category])
 
+      /**
+       * 锁定 / 解锁。
+       *
+       * 锁住 = AI 整理不许改动这条(reapplyLocked 会把它补回来)。
+       * 解锁之后就归 AI 管了,下次整理可能改写甚至删掉它 —— 这是解锁的
+       * 真实代价,界面上得说清楚,不能让人以为只是个收藏标记。
+       */
+      const toggleLock = async () => {
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/update', { id: row.id, locked: row.locked !== true })
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      /**
+       * 彻底删除。二次确认后才发请求,并且把正文摘要放进确认框 ——
+       * 只说「确定删除?」的话,用户根本不知道自己删的是哪条。
+       */
+      const remove = async () => {
+        const preview = String(row.text ?? '').trim().slice(0, 60)
+        // 二次确认。正文摘要要放进去 —— 只说「确定删除?」的话,
+        // 用户根本不知道自己删的是哪一条。
+        if (typeof globalThis.confirm === 'function' && !globalThis.confirm(t('panel.confirmDelete', { text: preview }))) {
+          return
+        }
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/delete', { id: row.id, confirm: true })
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errDelete', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const save = async () => {
         setBusy(true)
         setErr('')
@@ -786,6 +846,33 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                 'button',
                 { className: 'gm-btn', disabled: busy, onClick: archive },
                 t('panel.archive'),
+              ),
+              // 锁定/解锁。锁住的条目 AI 整理不会改动它,所以这个开关的
+              // 意义是「这条我认了,别动」,不是收藏。
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-btn',
+                  disabled: busy,
+                  title: row.locked ? t('panel.unlockHint') : t('panel.lockHint'),
+                  onClick: toggleLock,
+                },
+                row.locked ? t('panel.unlock') : t('panel.lock'),
+              ),
+            )
+          : null,
+        // 删除按钮只在归档页出现:正常条目该走「归档」(可找回),删除是
+        // 归档之后的清理动作。两个入口并存只会让人手滑。
+        // 注意这里是 `row.__archived` 而不是 `!readOnly` —— 归档页的卡片
+        // 整个是 readOnly 的(不能编辑/再归档),删除是唯一该保留的操作。
+        !editing && row.__archived === true
+          ? React.createElement(
+              'div',
+              { className: 'gm-row' },
+              React.createElement(
+                'button',
+                { className: 'gm-btn danger', disabled: busy, onClick: remove },
+                t('panel.delete'),
               ),
             )
           : null,
@@ -1997,7 +2084,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           try {
             const out = await api('/list?scope=' + encodeURIComponent(scope))
             if (mine !== seq.current) return
-            setRows(Array.isArray(out && out.rows) ? out.rows : [])
+            const list = Array.isArray(out && out.rows) ? out.rows : []
+            // 给归档条目打个标记:删除按钮只该在归档页出现,卡片不用
+            // 自己知道当前在哪个 tab。
+            setRows(scope === 'archive' ? list.map((r) => ({ ...r, __archived: true })) : list)
           } catch (error) {
             if (mine !== seq.current) return
             setErr(t('panel.errLoad', { msg: (error && error.message) || '' }))
