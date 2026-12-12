@@ -159,7 +159,6 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       // 模型选择器
       '.gm-optblock{display:flex;flex-direction:column;gap:6px}',
       '.gm-select{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;max-width:320px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
-      '.gm-modelpicks{display:flex;flex-direction:column;gap:6px;margin-top:2px}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -330,7 +329,6 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.organizeProviderHint': '一般只需填模型名。留空 = 跟随宿主默认。',
         'opt.modelFollow': '跟随当前默认',
         'opt.modelFollowHint': '跟随当前默认模型:{model}',
-        'opt.modelPick': '选模型',
         'opt.modelUnavailable': '宿主没有提供模型目录,只能手动填写。',
         'opt.modelNoModels': '没有可用的模型目录。',
         'opt.modelManual': '手动填写',
@@ -1458,13 +1456,15 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         )
 
       /**
-       * 「AI 整理用哪个模型」:两级下拉。
+       * 「AI 整理用哪个模型」:一个下拉搞定。
        *
        * 手打 `provider/model` 很难受 —— 模型 id 又长又难记,打错了要等到
        * 真去整理时才报错。这里直接枚举宿主可用的 provider 和模型。
        *
-       * 保留一个「跟随当前默认」选项(存空值),因为大多数人根本不需要
-       * 指定;顺带把当前默认是哪个模型显示出来,免得用户不知道在跟谁。
+       * **为什么是一个下拉而不是「跟随默认」单选 + 两个下拉**:单选是选上
+       * 就不能取消的,一旦勾了「跟随默认」,后面的下拉又被隐藏,用户就再也
+       * 选不回具体模型了 —— 这块功能等于废掉。把「跟随默认」做成列表里的
+       * 第一项,选进选出都只是换一个 option,不存在走不回去的状态。
        *
        * 目录拉不到时退回手动输入,不能让这块功能直接消失。
        */
@@ -1476,38 +1476,24 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         const providers = catalog && Array.isArray(catalog.providers) ? catalog.providers : []
         const noCatalog = catalog !== null && providers.length === 0
         // 目录不可用:退回手动填,至少还能用
-        const manual = noCatalog || (catalog && catalog.unavailable)
+        const manual = noCatalog || Boolean(catalog && catalog.unavailable)
 
         const defaultLabel =
           catalog && catalog.defaultSelection
             ? String(catalog.defaultSelection.provider) + ' / ' + String(catalog.defaultSelection.model)
             : ''
 
-        const group = providers.find((p) => p.id === provider)
-        const models = group ? group.models : []
-
-        /** 选 provider:顺手把不匹配的 model 清掉,避免留下无效组合。 */
-        const pickProvider = (nextProvider) => {
-          if (busy) return
-          const g = providers.find((p) => p.id === nextProvider)
-          const ids = g ? g.models.map((m) => m.id) : []
-          const keepModel = model !== '' && ids.includes(model)
-          // 两个字段合成一次写:分开写会各自 bump revision,第二次必冲突
-          writePatch(keepModel || model === '' ? { organizeProvider: nextProvider } : { organizeProvider: nextProvider, organizeModel: '' })
+        // 扁平化成「选项序号 → 选择」的映射。用序号当 option value 而不是
+        // 拼 `provider/model`,因为 model id 自己就可能带斜杠。
+        const choices = []
+        for (const p of providers) {
+          for (const m of p.models || []) {
+            choices.push({ provider: String(p.id), model: String(m.id), label: String(m.name || m.id), group: String(p.name || p.id) })
+          }
         }
-
-        const row = (label, hint, child) =>
-          React.createElement(
-            'div',
-            { className: 'gm-optrow gm-optrowTop' },
-            React.createElement(
-              'span',
-              { className: 'gm-opttext' },
-              React.createElement('span', { className: 'gm-optlabel' }, label),
-              hint ? React.createElement('span', { className: 'gm-hint' }, hint) : null,
-            ),
-            child,
-          )
+        const currentIndex = choices.findIndex((c) => c.provider === provider && c.model === model)
+        // -1 = 跟随默认(或配置里的组合已不在目录里)
+        const selectValue = currentIndex >= 0 ? String(currentIndex) : ''
 
         if (manual) {
           return React.createElement(
@@ -1518,6 +1504,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             text('organizeProvider', t('opt.organizeProvider'), t('opt.organizeProviderHint')),
             text('organizeModel', t('opt.organizeModel'), t('opt.organizeModelHint')),
           )
+        }
+
+        // 按 provider 分组画 optgroup
+        const groups = []
+        const seen = new Map()
+        for (let i = 0; i < choices.length; i++) {
+          const c = choices[i]
+          if (!seen.has(c.group)) {
+            seen.set(c.group, { label: c.group, items: [] })
+            groups.push(seen.get(c.group))
+          }
+          seen.get(c.group).items.push({ value: String(i), label: c.label, key: String(i) })
         }
 
         return React.createElement(
@@ -1531,66 +1529,39 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               ? t('opt.modelFollowHint', { model: defaultLabel })
               : t('opt.organizeModelHint'),
           ),
-
-          // 「跟随默认」开关:开着就清空两个字段
           React.createElement(
-            'label',
-            { className: 'gm-choice' + (following ? ' on' : '') },
-            React.createElement('input', {
-              type: 'radio',
-              name: 'gm-model-mode',
-              checked: following,
+            'select',
+            {
+              className: 'gm-select',
+              'data-key': 'organizeModel',
+              value: selectValue,
               disabled: busy,
-              onChange: () => {
+              onChange: (e) => {
                 if (busy) return
-                // 清空两个字段 = 跟随默认,一次写完
-                writePatch({ organizeProvider: '', organizeModel: '' })
+                const raw = String(e.target.value)
+                if (raw === '') {
+                  // 选「跟随默认」= 两个字段一起清空,一次写完
+                  writePatch({ organizeProvider: '', organizeModel: '' })
+                  return
+                }
+                const picked = choices[Number(raw)]
+                if (!picked) return
+                writePatch({ organizeProvider: picked.provider, organizeModel: picked.model })
               },
-            }),
-            React.createElement('span', null, t('opt.modelFollow')),
-          ),
-
-          following
-            ? null
-            : React.createElement(
-                'div',
-                { className: 'gm-modelpicks' },
-                React.createElement(
-                  'div',
-                  { className: 'gm-optrow gm-optrowTop' },
-                  React.createElement('span', { className: 'gm-hint' }, t('opt.organizeProvider')),
-                  React.createElement(
-                    'select',
-                    {
-                      className: 'gm-select',
-                      value: provider,
-                      disabled: busy,
-                      onChange: (e) => pickProvider(e.target.value),
-                    },
-                    React.createElement('option', { value: '' }, '—'),
-                    providers.map((p) => React.createElement('option', { value: p.id, key: p.id }, p.name || p.id)),
-                  ),
-                ),
-                React.createElement(
-                  'div',
-                  { className: 'gm-optrow gm-optrowTop' },
-                  React.createElement('span', { className: 'gm-hint' }, t('opt.modelPick')),
-                  React.createElement(
-                    'select',
-                    {
-                      className: 'gm-select',
-                      value: model,
-                      disabled: busy || provider === '',
-                      onChange: (e) => {
-                        if (busy) return
-                        write('organizeModel', e.target.value)
-                      },
-                    },
-                    React.createElement('option', { value: '' }, '—'),
-                    models.map((m) => React.createElement('option', { value: m.id, key: m.id }, m.name || m.id)),
-                  ),
-                ),
+            },
+            React.createElement(
+              'option',
+              { value: '' },
+              defaultLabel ? t('opt.modelFollowHint', { model: defaultLabel }) : t('opt.modelFollow'),
+            ),
+            groups.map((g) =>
+              React.createElement(
+                'optgroup',
+                { label: g.label, key: g.label },
+                g.items.map((it) => React.createElement('option', { value: it.value, key: it.key }, it.label)),
               ),
+            ),
+          ),
         )
       }
 

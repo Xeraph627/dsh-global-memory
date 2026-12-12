@@ -851,28 +851,31 @@ test('选项:连续保存两次不会撞乐观锁', async () => {
   assert.ok(after.includes('已保存'), '第二次也要保存成功')
 })
 
-test('选项:模型从选择器里挑,不用手打 provider/model', async () => {
+test('选项:模型从下拉里挑,选进选出都行', async () => {
   const writes = []
+  let editable = { organizeProvider: 'p1', organizeModel: 'm1' }
   const { mod, log, React } = loadBundle({
     handleModelsItself: true,
     fetchImpl: async (url, init) => {
       if (url.includes('/settings/read')) {
-        return settingsReadResponse({ organizeProvider: 'p1', organizeModel: 'm1' })
+        return settingsReadResponse({ organizeProvider: editable.organizeProvider, organizeModel: editable.organizeModel })
       }
       if (url.includes('/settings/models')) return settingsModelsResponse()
       if (url.includes('/settings/write')) {
-        writes.push(JSON.parse(init.body))
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        editable = { ...editable, ...body.patch }
         return jsonResponse(200, {
           ok: true,
-          revision: 5,
+          revision: 5 + writes.length,
           editable: {
             autoMemory: false,
             hintEnabled: false,
             injectBudgetChars: 4000,
             maxWritesPerTurn: 3,
             organizedRawDisposition: 'archive',
-            organizeModel: 'm3',
-            organizeProvider: 'p2',
+            organizeModel: editable.organizeModel,
+            organizeProvider: editable.organizeProvider,
           },
         })
       }
@@ -887,23 +890,100 @@ test('选项:模型从选择器里挑,不用手打 provider/model', async () => 
   await new Promise((r) => setTimeout(r, 10))
   const tree = React.render(section.Component({ close() {} }))
 
-  const selects = find(tree, (n) => n.type === 'select')
-  assert.ok(selects.length >= 2, '要有 provider 和模型两个下拉')
+  // 只有一个下拉:多选一的下拉不会出现「选进去就出不来」的死角
+  const selects = find(tree, (n) => n.type === 'select' && n.props['data-key'] === 'organizeModel')
+  assert.equal(selects.length, 1, '模型选择该是一个下拉')
+  const select = selects[0]
 
-  // provider 下拉里该有宿主给的选项
-  const providerSelect = selects[0]
-  const values = providerSelect.children.map((o) => o.props.value)
-  assert.ok(values.includes('p1') && values.includes('p2'), 'provider 要来自宿主目录')
+  // 第一项是「跟随默认」,后面按 provider 分组
+  const first = select.children[0]
+  assert.equal(first.props.value, '', '第一项是跟随默认(空值)')
+  const groups = select.children.slice(1)
+  assert.ok(groups.length >= 2, '按 provider 分组')
+  assert.equal(groups[0].type, 'optgroup')
 
-  // 换到 p2:model 该跟着清空(旧 model 不属于新 provider)
-  await providerSelect.props.onChange({ target: { value: 'p2' } })
+  // 当前配置 p1/m1 应该落在某个具体选项上,而不是「跟随默认」
+  assert.notEqual(select.props.value, '', '已有具体模型时不该显示成跟随默认')
+
+  // 挑 p2 下的 m3
+  const p2Group = groups.find((g) => g.props.label === 'P2')
+  assert.ok(p2Group, '要有 P2 这一组')
+  const m3 = p2Group.children[0]
+  await select.props.onChange({ target: { value: m3.props.value } })
   await new Promise((r) => setTimeout(r, 10))
 
-  const patch = writes[0].patch
-  assert.equal(patch.organizeProvider, 'p2')
-  assert.equal(patch.organizeModel, '', '换了 provider 之后不匹配的 model 要清掉')
-  // 两个字段必须合成一次写,否则第二次会撞 revision
-  assert.equal(writes.length, 1, 'provider 和 model 要一次写完')
+  assert.equal(writes[0].patch.organizeProvider, 'p2')
+  assert.equal(writes[0].patch.organizeModel, 'm3')
+  assert.equal(writes.length, 1, 'provider 和 model 要一次写完,否则撞 revision')
+
+  // 再选回「跟随默认」—— 这一步以前是走不回去的
+  const tree2 = React.render(section.Component({ close() {} }))
+  const select2 = find(tree2, (n) => n.type === 'select' && n.props['data-key'] === 'organizeModel')[0]
+  await select2.props.onChange({ target: { value: '' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(writes[1].patch.organizeProvider, '', '要能选回跟随默认')
+  assert.equal(writes[1].patch.organizeModel, '')
+})
+
+test('选项:选过具体模型后还能选回跟随默认', async () => {
+  // 回归用例。曾经把「跟随默认」做成单独的单选按钮:单选选上不能取消,
+  // 而后面的下拉又只在「不跟随」时才渲染 —— 一旦点了跟随默认,模型选择
+  // 就彻底锁死,再也选不回具体模型。改成单下拉后不存在这个死角。
+  const writes = []
+  let editable = { organizeProvider: '', organizeModel: '' } // 当前是跟随默认
+  const { mod, log, React } = loadBundle({
+    handleModelsItself: true,
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        return settingsReadResponse({ organizeProvider: editable.organizeProvider, organizeModel: editable.organizeModel })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        editable = { ...editable, ...body.patch }
+        return jsonResponse(200, {
+          ok: true,
+          revision: 9,
+          editable: {
+            autoMemory: false,
+            hintEnabled: false,
+            injectBudgetChars: 4000,
+            maxWritesPerTurn: 3,
+            organizedRawDisposition: 'archive',
+            organizeModel: editable.organizeModel,
+            organizeProvider: editable.organizeProvider,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  // 从「跟随默认」状态出发,先挑一个具体模型
+  let tree = React.render(section.Component({ close() {} }))
+  let select = find(tree, (n) => n.type === 'select' && n.props['data-key'] === 'organizeModel')[0]
+  assert.equal(select.props.value, '', '初始是跟随默认')
+  const p1Group = select.children.slice(1).find((g) => g.props.label === 'P1')
+  await select.props.onChange({ target: { value: p1Group.children[0].props.value } })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(writes[0].patch.organizeModel, 'm1')
+
+  // 下拉仍然在(不是被隐藏掉),所以还能再选回去
+  tree = React.render(section.Component({ close() {} }))
+  select = find(tree, (n) => n.type === 'select' && n.props['data-key'] === 'organizeModel')[0]
+  assert.ok(select, '选了具体模型之后下拉必须还在')
+  await select.props.onChange({ target: { value: '' } })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(writes[1].patch.organizeProvider, '')
+  assert.equal(writes[1].patch.organizeModel, '')
 })
 
 test('选项:模型目录不可用时退回手动输入,功能不消失', async () => {
