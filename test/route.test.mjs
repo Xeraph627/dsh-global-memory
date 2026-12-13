@@ -982,3 +982,94 @@ test('/delete 不存在的 id 返回 404', async () => {
   })
   assert.equal(out.status, 404)
 })
+// ---------- 导出 ----------
+
+test('/export 默认导正式条目', async () => {
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '正式一条', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })
+  // 再写一条进 raw
+  const tools = (await import('../index.js'))
+  const out = await call(routes, '/dsh-global-memory-api/export', { method: 'POST', body: {} })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.scope, 'organized')
+  const parsed = JSON.parse(body.text)
+  assert.equal(parsed.entries.length, 1)
+  assert.equal(parsed.entries[0].text, '正式一条')
+  assert.equal(parsed.entries[0].category, 'user')
+})
+
+test('/export scope=all 带上待整理', async () => {
+  const { routes } = await boot({ remember: true })
+  // remember 走 organized,这里再用导入落一条 raw
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水一条', category: 'fact' }] },
+  })
+  const out = await call(routes, '/dsh-global-memory-api/export', {
+    method: 'POST',
+    body: { scope: 'all' },
+  })
+  const body = JSON.parse(out.text)
+  const parsed = JSON.parse(body.text)
+  assert.equal(parsed.entries.length, 1)
+  assert.equal(parsed.entries[0].text, '流水一条')
+})
+
+test('/export 默认不含归档,要了就带上', async () => {
+  const { routes } = await boot()
+  const w = JSON.parse((await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '会被归档的', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })).text)
+  await call(routes, '/dsh-global-memory-api/archive', { method: 'POST', body: { id: w.id } })
+
+  const without = JSON.parse((await call(routes, '/dsh-global-memory-api/export', { method: 'POST', body: {} })).text)
+  assert.equal(JSON.parse(without.text).entries.length, 0, '默认不带归档')
+
+  const withArc = JSON.parse((await call(routes, '/dsh-global-memory-api/export', {
+    method: 'POST',
+    body: { includeArchive: true },
+  })).text)
+  assert.equal(JSON.parse(withArc.text).entries.length, 1, '要了就带上')
+})
+
+test('/export 空库返回空数组而不是报错', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/export', { method: 'POST', body: {} })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.count, 0)
+  assert.deepEqual(JSON.parse(body.text).entries, [])
+})
+
+test('导出的内容能原样导回来', async () => {
+  // 这是导出的核心承诺:格式和导入对齐,备份过半年还读得回去。
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '第一条要备份的', category: 'user', sessionId: 's1', messageId: 'm1' },
+  })
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '第二条要备份的', category: 'project', sessionId: 's1', messageId: 'm2' },
+  })
+
+  const exported = JSON.parse((await call(routes, '/dsh-global-memory-api/export', { method: 'POST', body: {} })).text)
+
+  // 拿导出文本走一遍导入预览
+  const preview = await call(routes, '/dsh-global-memory-api/import/preview', {
+    method: 'POST',
+    body: { text: exported.text },
+  })
+  assert.equal(preview.status, 200)
+  const previewBody = JSON.parse(preview.text)
+  assert.equal(previewBody.ok, true, '导出的文件要能被导入解析')
+  assert.equal(previewBody.entries.length, 2)
+  const texts = previewBody.entries.map((e) => e.text).sort()
+  assert.deepEqual(texts, ['第一条要备份的', '第二条要备份的'])
+})

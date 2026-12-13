@@ -1227,6 +1227,59 @@ export function apply(ctx, config) {
       `${name}: route/import-apply`,
     )
 
+    // --- 导出:把记忆落成一份能再导回来的 JSON ---
+    //
+    // 格式刻意和 /import/preview 对齐(`{ entries: [{ text, category }] }`),
+    // 这样导出的文件直接粘回导入框就能还原。导出和导入各写一套格式的话,
+    // 用户备份出来的东西过半年自己都读不回去了。
+    ctx.effect(
+      () =>
+        route(webServer, '/export', async (body) => {
+          const s = await needStore()
+          const scope = body?.scope === 'all' ? 'all' : body?.scope === 'raw' ? 'raw' : 'organized'
+          // 归档默认不带:它是「删了但又想留一手」的东西,不是正式记忆。
+          // 想连归档一起备份时显式要。
+          const withArchive = body?.includeArchive === true
+
+          /** @type {Array<{ text: string, category: string }>} */
+          const entries = []
+          const seen = new Set()
+          const push = (rows) => {
+            for (const row of rows) {
+              const text = typeof row?.text === 'string' ? row.text.trim() : ''
+              if (text === '' || seen.has(text)) continue
+              seen.add(text)
+              entries.push({ text, category: s.cat(row.category) })
+            }
+          }
+
+          if (scope === 'all') {
+            push(s.listOrganized())
+            push(s.listRaw())
+          } else if (scope === 'raw') {
+            push(s.listRaw())
+          } else {
+            push(s.listOrganized())
+          }
+          if (withArchive) push(s.listArchive())
+
+          // 导出的 payload 里带上时间和条数,方便人肉确认这份备份是什么时候的;
+          // 导入时这些字段会被忽略(它只认 entries),不影响回灌。
+          return {
+            body: {
+              ok: true,
+              exportedAt: new Date().toISOString(),
+              scope,
+              includeArchive: withArchive,
+              count: entries.length,
+              // 直接给文本,界面拿去下载,不用再序列化一遍
+              text: JSON.stringify({ entries }, null, 2),
+            },
+          }
+        }),
+      `${name}: route/export`,
+    )
+
     logger.info?.(`[${name}] 界面接口已挂在 ${API_BASE}`)
   })
 

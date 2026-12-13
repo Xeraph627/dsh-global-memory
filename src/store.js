@@ -179,6 +179,16 @@ export class MemoryStore {
   }
 
   /**
+   * 全部归档条目,按时间。
+   * @returns {Array<object>} 条目数组
+   */
+  listArchive() {
+    return [...this.archive.entries()]
+      .map(([, v]) => v)
+      .sort((a, b) => (a.createdAt - b.createdAt) || String(a.id).localeCompare(String(b.id)))
+  }
+
+  /**
    * 写一条记忆。过四道闸:规范化 → 密钥扫描 → 去重 → 落表。
    *
    * 默认写 raw;`into: 'organized'` 时直接写正式条目(用户点「记住」走这条,

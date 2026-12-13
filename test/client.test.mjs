@@ -243,7 +243,17 @@ function makeDocument(log) {
       },
     },
     createElement(tag) {
-      return { tag, attributes: {}, textContent: '', setAttribute(k, v) { this.attributes[k] = v } }
+      return {
+        tag,
+        attributes: {},
+        textContent: '',
+        setAttribute(k, v) { this.attributes[k] = v },
+        // 导出功能靠 a.click() 触发下载。不补这个方法会在沙箱里抛
+        // TypeError,被 catch 吃掉,表现成「导出没反应」。
+        click() {
+          log.clicks.push({ tag, href: this.href, download: this.download })
+        },
+      }
     },
     querySelectorAll() {
       return []
@@ -255,7 +265,10 @@ function makeDocument(log) {
       }
       return null
     },
-    body: { appendChild() {} },
+    body: {
+      appendChild() {},
+      removeChild() {},
+    },
   }
 }
 
@@ -264,7 +277,7 @@ function makeDocument(log) {
  * `fetchImpl` 用来注入假响应。
  */
 function loadBundle({ fetchImpl, confirmImpl, handleModelsItself = false } = {}) {
-  const log = { styles: [], sets: [], fetches: [], registered: [] }
+  const log = { styles: [], sets: [], fetches: [], registered: [], blobs: [], createdUrls: [], clicks: [] }
   const doc = makeDocument(log)
   const React = makeReact(log)
 
@@ -298,7 +311,23 @@ function loadBundle({ fetchImpl, confirmImpl, handleModelsItself = false } = {})
     },
     location: { href: 'http://127.0.0.1:8080/' },
     document: doc,
+    // 导出功能要用 Blob + createObjectURL 触发下载。vm 沙箱里没有,给个
+    // 最小实现:把内容记进 log.downloads,测试就能断言导出了什么。
+    Blob: class Blob {
+      constructor(parts, opts) {
+        this.parts = parts
+        this.type = opts && opts.type
+        log.blobs.push(this)
+      }
+    },
   }
+  // URL 本体是 Node 的,只补上浏览器那两个静态方法
+  sandbox.URL = Object.create(URL)
+  sandbox.URL.createObjectURL = (blob) => {
+    log.createdUrls.push(blob)
+    return 'blob:fake/' + log.createdUrls.length
+  }
+  sandbox.URL.revokeObjectURL = () => {}
   // 浏览器里一定有 confirm,vm 沙箱里没有 —— 想测二次确认就得显式注入
   if (typeof confirmImpl === 'function') sandbox.confirm = confirmImpl
   sandbox.window = sandbox
@@ -1007,7 +1036,9 @@ test('选项:模型目录不可用时退回手动输入,功能不消失', async 
   const tree = React.render(section.Component({ close() {} }))
 
   // 没有下拉,但要能手动填 —— 不能因为拉不到目录就把这项功能拿掉
-  assert.equal(find(tree, (n) => n.type === 'select').length, 0, '目录不可用时不画下拉')
+  // 只数带 data-key 的下拉:页面上还有别的 select(比如导出范围),
+  // 一刀切数所有 select 会把无关的也算进来。
+  assert.equal(find(tree, (n) => n.type === 'select' && n.props['data-key'] !== undefined).length, 0, '目录不可用时不画模型下拉')
   const textInputs = find(tree, (n) => n.type === 'input' && n.props.type === 'text')
   assert.ok(textInputs.length >= 2, '要退回两个手动输入框')
   const text = textOf(tree)
@@ -1931,4 +1962,114 @@ test('删除按钮只在归档页出现,正常条目页没有', async () => {
   tree = React.render(section.Component({ close() {} }))
   const delBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '删除')
   assert.equal(delBtn.length, 0, '正常条目页不该有删除按钮,该走归档')
+})
+// ---------- 导出 ----------
+
+test('导出:点按钮会请求 /export 并触发下载', async () => {
+  let exportBody = null
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/export')) {
+        exportBody = JSON.parse(init.body)
+        return jsonResponse(200, {
+          ok: true,
+          count: 2,
+          scope: 'organized',
+          includeArchive: false,
+          text: JSON.stringify({ entries: [{ text: 'a', category: 'user' }] }),
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  assert.ok(textOf(tree).includes('导出记忆'), '要有导出区块')
+
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '导出')[0]
+  assert.ok(btn, '要有导出按钮')
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.deepEqual(exportBody, { scope: 'organized', includeArchive: false }, '默认只导正式条目')
+  assert.equal(log.blobs.length, 1, '要生成一个 Blob')
+  assert.ok(log.blobs[0].parts[0].includes('entries'), 'Blob 里是导出内容')
+  assert.equal(log.createdUrls.length, 1, '要建下载链接')
+
+  tree = React.render(section.Component({ close() {} }))
+  assert.ok(textOf(tree).includes('已导出 2 条'), '要告诉用户导出了几条')
+})
+
+test('导出:选全部范围并带上归档时,请求参数跟着变', async () => {
+  let exportBody = null
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/export')) {
+        exportBody = JSON.parse(init.body)
+        return jsonResponse(200, { ok: true, count: 1, text: '{"entries":[]}' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const sel = find(tree, (n) => n.type === 'select' && n.props.value === 'organized' && !n.props['data-key'])[0]
+  assert.ok(sel, '要有范围选择')
+  await sel.props.onChange({ target: { value: 'all' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const cb = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  assert.ok(cb, '要有「连归档一起」勾选框')
+  await cb.props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '导出')[0]
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(exportBody.scope, 'all')
+  assert.equal(exportBody.includeArchive, true)
+})
+
+test('导出:空库时提示没东西可导,不生成文件', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/export')) {
+        return jsonResponse(200, { ok: true, count: 0, text: '{"entries":[]}' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '导出')[0]
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(log.blobs.length, 0, '没东西就不该生成空文件')
+  tree = React.render(section.Component({ close() {} }))
+  assert.ok(textOf(tree).includes('没有条目'), '要说清楚为什么没导')
 })

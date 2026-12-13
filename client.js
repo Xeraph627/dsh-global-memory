@@ -392,6 +392,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'roll.done': '已回退,恢复 {n} 条。',
         'roll.err': '回退失败:{msg}',
 
+        'exp.title': '导出记忆',
+        'exp.desc': '存成一份 JSON 文件。格式和下面的导入对齐,以后想搬回来直接粘进导入框就行。',
+        'exp.scopeOrganized': '只导正式条目',
+        'exp.scopeAll': '正式条目 + 待整理',
+        'exp.scopeRaw': '只导待整理',
+        'exp.includeArchive': '连归档一起',
+        'exp.button': '导出',
+        'exp.working': '导出中…',
+        'exp.done': '已导出 {n} 条。',
+        'exp.empty': '这个范围里没有条目,没东西可导。',
+        'exp.err': '导出失败:{msg}',
         'imp.title': '导入旧记忆',
         'imp.desc': '从别的记忆插件搬过来。给一个文件路径,或者直接把内容粘进来 —— 会自动识别 JSON 或按行切分。导入的条目先进待整理区,确认无误后再用上面的 AI 整理合并。',
         'imp.pathLabel': '文件路径',
@@ -554,6 +565,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'roll.done': 'Rolled back — {n} entries restored.',
         'roll.err': 'Rollback failed: {msg}',
 
+        'exp.title': 'Export memories',
+        'exp.desc': 'Save to a JSON file. The format matches the importer below, so you can paste it back later.',
+        'exp.scopeOrganized': 'Organized only',
+        'exp.scopeAll': 'Organized + pending',
+        'exp.scopeRaw': 'Pending only',
+        'exp.includeArchive': 'Include archive',
+        'exp.button': 'Export',
+        'exp.working': 'Exporting…',
+        'exp.done': 'Exported {n} entries.',
+        'exp.empty': 'Nothing to export in this scope.',
+        'exp.err': 'Export failed: {msg}',
         'imp.title': 'Import old memory',
         'imp.desc': 'Bring memories over from another plugin. Give a file path, or paste the content — JSON is detected automatically, plain text is split by line. Imported entries go to pending first; use AI organize above to merge them once they look right.',
         'imp.pathLabel': 'File path',
@@ -1156,6 +1178,103 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * 导入固定进 raw 待整理区 —— 旧记忆往往零散重复,直接进正式层会
      * 污染注入内容;先进流水,想用再走一次 AI 整理。
      */
+    /**
+     * 导出区块:把记忆存成一份 JSON 文件。
+     *
+     * 格式和导入对齐,导出来的文件能直接粘回导入框 —— 备份的意义就是
+     * 「以后还能用」,导出一套格式、导入另一套格式等于没备份。
+     */
+    const ExportBlock = ({ t }) => {
+      const [scope, setScope] = React.useState('organized')
+      const [includeArchive, setIncludeArchive] = React.useState(false)
+      const [busy, setBusy] = React.useState(false)
+      const [err, setErr] = React.useState('')
+      const [note, setNote] = React.useState('')
+
+      const run = async () => {
+        setBusy(true)
+        setErr('')
+        setNote('')
+        try {
+          const out = await api('/export', { scope, includeArchive })
+          if (!out || out.ok !== true) {
+            setErr(t('exp.err', { msg: (out && out.error) || '' }))
+            return
+          }
+          if (out.count === 0) {
+            setNote(t('exp.empty'))
+            return
+          }
+          // 文件名带日期,免得连导几次分不清哪个是新的
+          const stamp = new Date().toISOString().slice(0, 10)
+          download(`${'dsh-memory-' + stamp}.json`, out.text)
+          setNote(t('exp.done', { n: out.count }))
+        } catch (error) {
+          setErr(t('exp.err', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      return React.createElement(
+        'div',
+        { className: 'gm-orgblock' },
+        React.createElement('div', { className: 'gm-orgtitle' }, t('exp.title')),
+        React.createElement('div', { className: 'gm-hint' }, t('exp.desc')),
+        React.createElement(
+          'div',
+          { className: 'gm-row' },
+          React.createElement(
+            'select',
+            { value: scope, onChange: (e) => setScope(e.target.value), disabled: busy },
+            React.createElement('option', { value: 'organized' }, t('exp.scopeOrganized')),
+            React.createElement('option', { value: 'all' }, t('exp.scopeAll')),
+            React.createElement('option', { value: 'raw' }, t('exp.scopeRaw')),
+          ),
+          React.createElement(
+            'label',
+            { className: 'gm-row', style: { gap: '4px', fontSize: '12px' } },
+            React.createElement('input', {
+              type: 'checkbox',
+              checked: includeArchive,
+              disabled: busy,
+              onChange: (e) => setIncludeArchive(e.target.checked),
+            }),
+            t('exp.includeArchive'),
+          ),
+          React.createElement(
+            'button',
+            { className: 'gm-btn primary', disabled: busy, onClick: run },
+            busy ? t('exp.working') : t('exp.button'),
+          ),
+        ),
+        err ? React.createElement('div', { className: 'gm-err' }, err) : null,
+        note ? React.createElement('div', { className: 'gm-ok' }, note) : null,
+      )
+    }
+
+    /**
+     * 触发一次文件下载。
+     *
+     * 纯前端只能走 Blob + 临时 a[download]:没有后端写盘权限,也不该有 ——
+     * 浏览器让用户自己选存哪儿更安全。
+     *
+     * @param {string} filename 文件名
+     * @param {string} text 文件内容
+     */
+    const download = (filename, text) => {
+      const blob = new Blob([text], { type: 'application/json;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = filename
+      document.body.appendChild(a)
+      a.click()
+      document.body.removeChild(a)
+      // 立刻回收会让部分浏览器来不及开始下载,给一点余量
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+    }
+
     const ImportBlock = ({ t, onImported }) => {
       const [phase, setPhase] = React.useState('idle')
       const [path, setPath] = React.useState('')
@@ -2289,6 +2408,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         React.createElement(RollbackBlock, { t, onRolledBack: () => load('organized') }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement(ImportBlock, { t, onImported: () => load('raw') }),
+        React.createElement('div', { className: 'gm-sep' }),
+        React.createElement(ExportBlock, { t }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement('div', { className: 'gm-count' }, t('panel.storePath')),
       )
