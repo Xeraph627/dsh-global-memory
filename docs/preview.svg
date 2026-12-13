@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <rect width="640" height="300" rx="20" fill="#f3f5f9"/>
+
+  <!-- 左边:记忆库,三层 -->
+  <rect x="56" y="52" width="232" height="196" rx="14" fill="#ffffff" stroke="#d6dde7" stroke-width="2"/>
+
+  <!-- organized:高亮,因为它会被注入 -->
+  <rect x="72" y="70" width="200" height="46" rx="10" fill="#e8f1fa" stroke="#247bbf" stroke-width="2"/>
+  <circle cx="92" cy="93" r="6" fill="#247bbf"/>
+  <rect x="108" y="82" width="112" height="7" rx="3.5" fill="#8fb6d6"/>
+  <rect x="108" y="97" width="76" height="7" rx="3.5" fill="#b9d2e6"/>
+
+  <!-- raw:只追加的流水 -->
+  <rect x="72" y="128" width="200" height="46" rx="10" fill="#f2f4f7" stroke="#d6dde7" stroke-width="2"/>
+  <circle cx="92" cy="151" r="6" fill="#aab6c4"/>
+  <rect x="108" y="140" width="96" height="7" rx="3.5" fill="#c3ccd7"/>
+  <rect x="108" y="155" width="64" height="7" rx="3.5" fill="#d6dde7"/>
+
+  <!-- archive:不注入,内容还在 -->
+  <rect x="72" y="186" width="200" height="46" rx="10" fill="#fafbfc" stroke="#e4e9ef" stroke-width="2"/>
+  <circle cx="92" cy="209" r="6" fill="#ccd4dd"/>
+  <rect x="108" y="198" width="84" height="7" rx="3.5" fill="#dde3ea"/>
+  <rect x="108" y="213" width="56" height="7" rx="3.5" fill="#e8edf2"/>
+
+  <!-- 只有正式层流向会话 -->
+  <path d="M288 93h40" fill="none" stroke="#247bbf" stroke-width="3" stroke-linecap="round"/>
+  <path d="M322 86l8 7-8 7" fill="none" stroke="#247bbf" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- 右边:一个会话,顶上带进注入的记忆 -->
+  <rect x="352" y="52" width="232" height="196" rx="14" fill="#ffffff" stroke="#b7c3d2" stroke-width="2"/>
+  <rect x="368" y="70" width="200" height="38" rx="9" fill="#e8f1fa" stroke="#247bbf" stroke-width="2"/>
+  <rect x="382" y="80" width="104" height="6" rx="3" fill="#8fb6d6"/>
+  <rect x="382" y="92" width="140" height="6" rx="3" fill="#b9d2e6"/>
+
+  <!-- 对话正文 -->
+  <circle cx="384" cy="146" r="9" fill="#d6dde7"/>
+  <rect x="402" y="136" width="150" height="7" rx="3.5" fill="#d6dde7"/>
+  <rect x="402" y="150" width="112" height="7" rx="3.5" fill="#e4e9ef"/>
+  <rect x="402" y="164" width="132" height="7" rx="3.5" fill="#e4e9ef"/>
+
+  <circle cx="552" cy="206" r="9" fill="#247bbf"/>
+  <rect x="410" y="196" width="126" height="7" rx="3.5" fill="#e4e9ef"/>
+  <rect x="410" y="210" width="88" height="7" rx="3.5" fill="#eef2f6"/>
+</svg>

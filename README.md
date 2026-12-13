@@ -178,20 +178,23 @@ categories:
 
 ## 安装
 
+**DSH 桌面端**：profile 默认不允许用命令行装插件，得走界面。打开「插件管理」，点「添加插件」，在弹出的框里填下面任意一种来源：
+
+- npm 包名：`@xeraph627/dsh-global-memory`
+- Git 仓库地址：`https://github.com/Xeraph627/dsh-global-memory`
+- 本地目录的路径
+
+装完在插件管理里启用，然后刷新页面。
+
+**命令行**（非桌面端，或已开启命令行安装的 profile）：
+
 ```
 dsh plugin --profile <name> add @xeraph627/dsh-global-memory
 ```
 
-或者从本地目录：
+三种来源都收：npm 包名、Git 仓库地址、本地目录路径。
 
-```
-dsh plugin --profile <name> add /path/to/dsh-global-memory
-```
-
-> 包名带 scope 是有意为之。裸包名 `dsh-global-memory` 在 npm 上已经被别人占了
-> （一个同名记忆插件），等做完才发现就没法发了。这里趁早占住 `@xeraph627/`。
-
-装完在插件管理里启用，然后刷新页面。
+> 裸包名 `dsh-global-memory` 在 npm 上是**另一个插件**，不是这个。认准带 `@xeraph627/` 的完整名字。
 
 ## 已知限制
 
