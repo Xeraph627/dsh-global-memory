@@ -218,6 +218,19 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-btn.danger:hover:not(:disabled){background:var(--dsw-alias-label-error, #d9534f);color:#fff;opacity:1}',
       '.gm-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}',
       '.gm-badge.locked{color:var(--dsw-alias-brand-primary)}',
+      // 整理草稿的变化标记。左边一道色条 + 一个小标签,一眼能扫出哪几条被动过。
+      // 用色条而不是整块底色:正文要读,背景太花反而看不清字。
+      '.gm-tag{font-size:11px;padding:1px 6px;border-radius:999px;border:1px solid currentColor;line-height:1.6}',
+      '.gm-tag.added{color:var(--dsw-alias-brand-primary)}',
+      '.gm-tag.rewritten{color:#c98a00}',
+      '.gm-tag.kept{color:var(--dsw-alias-label-secondary)}',
+      '.gm-tag.removed{color:var(--dsw-alias-label-error, #d9534f)}',
+      '.gm-legend{display:flex;gap:8px;flex-wrap:wrap;align-items:center}',
+      '.gm-change-added{border-left:3px solid var(--dsw-alias-brand-primary)}',
+      '.gm-change-rewritten{border-left:3px solid #c98a00}',
+      '.gm-change-kept{border-left:3px solid transparent;opacity:.72}',
+      '.gm-change-removed{border-left:3px solid var(--dsw-alias-label-error, #d9534f);opacity:.85}',
+      '.gm-was{font-size:11px;line-height:1.6;color:var(--dsw-alias-label-secondary);word-break:break-word}',
       '.gm-err{margin:6px 0 0;color:var(--dsw-alias-label-error, #d9534f);font-size:12px}',
       '.gm-sep{height:1px;background:var(--dsw-alias-border-l1);margin:2px 0}',
       '.gm-org{display:flex;flex-direction:column;gap:8px}',
@@ -341,6 +354,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.cancel': '取消',
         'panel.edit': '编辑',
         'panel.lock': '锁定',
+        'panel.promote': '移入正式条目',
+        'panel.promoteHint': '直接变成正式条目并锁住,以后 AI 整理不会改动它。不需要模型。',
+        'panel.errPromote': '移入失败:{msg}',
         'panel.unlock': '解锁',
         'panel.lockHint': '锁住之后 AI 整理不会改动这条',
         'panel.unlockHint': '解锁之后这条归 AI 整理管,下次整理可能改写甚至删掉它',
@@ -370,7 +386,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.generate': '生成整理草稿',
         'org.generating': '生成中…',
         'org.reviewCount': '待确认 {n} 条',
-        'org.diff': '新增 {added} · 移除 {removed} · 保留 {kept}',
+        'org.diff': '新增 {added} · 改写 {rewritten} · 移除 {removed} · 保留 {kept}',
+        'org.tagAdded': '新增',
+        'org.tagRewritten': '改写',
+        'org.tagRewrittenCategory': '改写 + 换分类',
+        'org.tagKept': '不变',
+        'org.tagCategoryChanged': '换分类',
+        'org.tagRemoved': '将被删除',
+        'org.was': '原来是:{text}',
+        'org.removedTitle': '模型删掉了 {n} 条',
+        'org.removedHint': '这些条目不在上面的草稿里。想留下就点「保留」。',
+        'org.keepRemoved': '保留',
         'org.locked': '另有 {n} 条锁定条目已自动保留',
         'org.dropped': '因过长省略了 {n} 条旧流水',
         'org.drop': '删掉这条',
@@ -515,6 +541,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.edit': 'Edit',
         'panel.archive': 'Archive',
         'panel.lock': 'Lock',
+        'panel.promote': 'Move to organized',
+        'panel.promoteHint': 'Becomes an organized entry and gets locked, so AI organize will not touch it. No model needed.',
+        'panel.errPromote': 'Move failed: {msg}',
         'panel.unlock': 'Unlock',
         'panel.lockHint': 'Locked entries are never touched by AI organize',
         'panel.unlockHint': 'Once unlocked, AI organize may rewrite or drop this entry',
@@ -543,7 +572,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.generate': 'Generate draft',
         'org.generating': 'Generating…',
         'org.reviewCount': '{n} to review',
-        'org.diff': '+{added} · −{removed} · {kept} kept',
+        'org.diff': '+{added} · ~{rewritten} · −{removed} · {kept} kept',
+        'org.tagAdded': 'New',
+        'org.tagRewritten': 'Rewritten',
+        'org.tagRewrittenCategory': 'Rewritten + recategorized',
+        'org.tagKept': 'Unchanged',
+        'org.tagCategoryChanged': 'Recategorized',
+        'org.tagRemoved': 'Will be removed',
+        'org.was': 'was: {text}',
+        'org.removedTitle': 'The model removed {n} entries',
+        'org.removedHint': 'These are not in the draft above. Keep them if you want them.',
+        'org.keepRemoved': 'Keep',
         'org.locked': '{n} locked entries kept automatically',
         'org.dropped': '{n} old pending entries skipped (too long)',
         'org.drop': 'Remove',
@@ -800,6 +839,25 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         }
       }
 
+      /**
+       * 把这条待整理流水直接移进正式条目。
+       *
+       * 不需要模型 —— 模型调不动的时候,这是唯一的手动整理通路。
+       * 移进去的条目会带 locked,以后 AI 整理不会改动它。
+       */
+      const promote = async () => {
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/promote', { id: row.id })
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errPromote', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
       const when = Number(row.updatedAt || row.createdAt || 0)
       const timeText = when ? new Date(when).toLocaleString() : ''
       const originText = row.origin === 'user' ? t('panel.fromUser') : t('panel.fromAgent')
@@ -883,6 +941,25 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               ),
             )
           : null,
+        // 「移入正式条目」只在待整理区出现。它是手动整理的唯一通路 ——
+        // 模型调不动的时候,用户也能自己把一条流水提上去。
+        // 放成 primary 是因为在这张卡上它是最该被点的动作。
+        !editing && row.__pending === true
+          ? React.createElement(
+              'div',
+              { className: 'gm-row' },
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-btn primary',
+                  disabled: busy,
+                  title: t('panel.promoteHint'),
+                  onClick: promote,
+                },
+                t('panel.promote'),
+              ),
+            )
+          : null,
         // 删除按钮只在归档页出现:正常条目该走「归档」(可找回),删除是
         // 归档之后的清理动作。两个入口并存只会让人手滑。
         // 注意这里是 `row.__archived` 而不是 `!readOnly` —— 归档页的卡片
@@ -924,7 +1001,15 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         try {
           const out = await api('/organize/draft', {})
           if (out && out.ok) {
-            setEntries(Array.isArray(out.draft) ? out.draft : [])
+            const draft = Array.isArray(out.draft) ? out.draft : []
+            // 把逐条变化标记合并进草稿:宿主按草稿顺序给了 entries,
+            // 顺序和 draft 一致,按下标贴上去就行。贴上去之后用户删条目、
+            // 改条目都不影响别的条目身上的标记 —— 比在渲染时按下标去
+            // meta.diff.entries 里查要稳,因为 drop 会让下标错位。
+            const marks = out.meta && Array.isArray(out.meta.diff && out.meta.diff.entries) ? out.meta.diff.entries : []
+            setEntries(
+              draft.map((e, i) => (marks[i] ? { ...e, change: marks[i].change, matchedText: marks[i].matchedText, categoryChanged: marks[i].categoryChanged } : e)),
+            )
             setMeta(out.meta || null)
             setPhase('review')
           } else {
@@ -946,6 +1031,29 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
       const patch = (index, next) => {
         setEntries((prev) => prev.map((e, i) => (i === index ? { ...e, ...next } : e)))
+      }
+
+      /**
+       * 把一条「被删掉的」条目按原文加回草稿,并标成保留。
+       *
+       * 标记成 kept 而不是 added:它对现状来说本来就是原样保留,标成新增
+       * 会让摘要里的数字变得莫名其妙。同时从「被删」列表里划掉,免得用户
+       * 点了之后还看到它挂在下面。
+       */
+      const keepRemoved = (row) => {
+        setEntries((prev) => [...prev, { text: row.text, category: row.category, change: 'kept' }])
+        setMeta((prev) => {
+          if (!prev || !prev.diff || !Array.isArray(prev.diff.removedEntries)) return prev
+          return {
+            ...prev,
+            diff: {
+              ...prev.diff,
+              removedEntries: prev.diff.removedEntries.filter((r) => r.text !== row.text),
+              removed: Math.max(0, (prev.diff.removed || 0) - 1),
+              kept: (prev.diff.kept || 0) + 1,
+            },
+          }
+        })
       }
 
       const drop = (index) => {
@@ -1006,7 +1114,16 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         if (meta) {
           const bits = []
           if (meta.diff) {
-            bits.push(t('org.diff', { added: meta.diff.added, removed: meta.diff.removed, kept: meta.diff.kept }))
+            // 数字摘要保留,但把「改写」也算进去 —— 只说新增/移除/保留的话,
+            // 模型润色过的那几条在摘要里是隐形的。
+            bits.push(
+              t('org.diff', {
+                added: meta.diff.added,
+                rewritten: meta.diff.rewritten || 0,
+                removed: meta.diff.removed,
+                kept: meta.diff.kept,
+              }),
+            )
           }
           if (meta.restoredLocked > 0) bits.push(t('org.locked', { n: meta.restoredLocked }))
           if (meta.droppedRaw > 0) bits.push(t('org.dropped', { n: meta.droppedRaw }))
@@ -1015,11 +1132,45 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           }
         }
 
+        // 图例:让人知道这几种底色/标签是什么意思
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-legend', key: 'legend' },
+            React.createElement('span', { className: 'gm-tag added' }, t('org.tagAdded')),
+            React.createElement('span', { className: 'gm-tag rewritten' }, t('org.tagRewritten')),
+            React.createElement('span', { className: 'gm-tag kept' }, t('org.tagKept')),
+            React.createElement('span', { className: 'gm-tag removed' }, t('org.tagRemoved')),
+          ),
+        )
+
         entries.forEach((entry, index) => {
+          const change = entry.change || 'added'
+          const tagText =
+            change === 'kept'
+              ? entry.categoryChanged
+                ? t('org.tagCategoryChanged')
+                : t('org.tagKept')
+              : change === 'rewritten'
+                ? entry.categoryChanged
+                  ? t('org.tagRewrittenCategory')
+                  : t('org.tagRewritten')
+                : t('org.tagAdded')
+
           children.push(
             React.createElement(
               'div',
-              { className: 'gm-card', key: 'e' + index },
+              { className: 'gm-card gm-change-' + change, key: 'e' + index },
+              React.createElement(
+                'div',
+                { className: 'gm-meta' },
+                React.createElement('span', { className: 'gm-tag ' + change }, tagText),
+                // 改写过的把原文放出来:不给出「原来是什么」,用户没法判断
+                // 这个改写是不是把意思改坏了,只能凭记忆。
+                change === 'rewritten' && entry.matchedText
+                  ? React.createElement('span', { className: 'gm-was' }, t('org.was', { text: entry.matchedText }))
+                  : null,
+              ),
               React.createElement('textarea', {
                 value: entry.text,
                 onChange: (e) => patch(index, { text: e.target.value }),
@@ -1046,6 +1197,40 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             ),
           )
         })
+
+        // 被删掉的条目单独列出来。它们在草稿里根本不存在,用户光看草稿
+        // 是看不见「模型把我这条删了」的 —— 这是最该被注意到的一类变化。
+        const removedList = meta && meta.diff && Array.isArray(meta.diff.removedEntries) ? meta.diff.removedEntries : []
+        if (removedList.length > 0) {
+          children.push(
+            React.createElement('div', { className: 'gm-orgtitle', key: 'removedTitle' }, t('org.removedTitle', { n: removedList.length })),
+          )
+          removedList.forEach((row, i) => {
+            children.push(
+              React.createElement(
+                'div',
+                { className: 'gm-card gm-change-removed', key: 'r' + i },
+                React.createElement(
+                  'div',
+                  { className: 'gm-meta' },
+                  React.createElement('span', { className: 'gm-tag removed' }, t('org.tagRemoved')),
+                  React.createElement('span', { className: 'gm-badge' }, categoryLabel(resolveCategory(row.category), t)),
+                ),
+                React.createElement('div', { className: 'gm-text' }, row.text),
+                React.createElement(
+                  'div',
+                  { className: 'gm-row' },
+                  // 「留着」= 把它按原文加回草稿并锁住,这样保存时不会被删
+                  React.createElement(
+                    'button',
+                    { className: 'gm-btn', onClick: () => keepRemoved(row) },
+                    t('org.keepRemoved'),
+                  ),
+                ),
+              ),
+            )
+          })
+        }
 
         children.push(
           React.createElement(
@@ -2204,9 +2389,16 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             const out = await api('/list?scope=' + encodeURIComponent(scope))
             if (mine !== seq.current) return
             const list = Array.isArray(out && out.rows) ? out.rows : []
-            // 给归档条目打个标记:删除按钮只该在归档页出现,卡片不用
-            // 自己知道当前在哪个 tab。
-            setRows(scope === 'archive' ? list.map((r) => ({ ...r, __archived: true })) : list)
+            // 给条目打个「现在在哪一层」的标记,卡片不用自己知道当前 tab:
+            // - __archived:删除按钮只该在归档页出现
+            // - __pending:只有待整理区才有「移入正式条目」
+            setRows(
+              scope === 'archive'
+                ? list.map((r) => ({ ...r, __archived: true }))
+                : scope === 'raw'
+                  ? list.map((r) => ({ ...r, __pending: true }))
+                  : list,
+            )
           } catch (error) {
             if (mine !== seq.current) return
             setErr(t('panel.errLoad', { msg: (error && error.message) || '' }))

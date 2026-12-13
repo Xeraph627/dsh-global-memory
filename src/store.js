@@ -431,6 +431,69 @@ export class MemoryStore {
   }
 
   /**
+   * 把一条「待整理」流水直接提升为正式条目。
+   *
+   * 这是给「模型调不动的时候」准备的手动通路:用户自己判断这条值不值得
+   * 进正式层,不需要 AI 整理。所以它走的是和「记住」一样的语义 ——
+   * 用户亲手确认过,写入即 `locked: true`,以后 AI 整理不许改它。
+   *
+   * 和 write({into:'organized'}) 的区别:那条是「新增」,这条是「搬家」,
+   * 成功后要把 raw 里的原件删掉,否则同一件事会在待整理区再出现一次,
+   * 用户会以为没搬成。
+   *
+   * @param {string} id 待整理条目的 id
+   * @param {{ text?: string, category?: string }} [patch] 顺带改正文/分类
+   * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object }>}
+   */
+  async promoteRaw(id, patch = {}) {
+    const key = String(id || '')
+    if (key === '') return { ok: false, reason: 'missing-id' }
+    const source = this.raw.get(key)
+    if (source === undefined) return { ok: false, reason: 'not-found' }
+
+    // 用户在界面上可能改过正文/分类,照样过闸:规范化 + 密钥扫描。
+    // 这一步不能省 —— 手动晋升绕过了 AI 整理,但绕不过写入的基本约束。
+    const rawText = patch.text !== undefined ? patch.text : source.text
+    const normalized = normalizeText(rawText)
+    if (!normalized.ok) {
+      return { ok: false, reason: normalized.reason === 'too-long' ? REJECT.TOO_LONG : REJECT.EMPTY }
+    }
+    const secret = scanSecrets(normalized.text)
+    if (!secret.safe) return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits } }
+
+    // 去重:正式层已经有同一条了就别再塞一遍。用户手动操作更要防这个,
+    // 因为重复的正式条目会一起被注入,白白占上下文。
+    const existing = this.listOrganized()
+    const dup = findDuplicate(normalized.text, existing)
+    if (dup.duplicate) {
+      return { ok: false, reason: REJECT.DUPLICATE, detail: { match: dup.match } }
+    }
+
+    const now = this.now()
+    const entry = {
+      id: makeEntryId(now),
+      text: normalized.text,
+      category: this.cat(patch.category !== undefined ? patch.category : source.category),
+      createdAt: now,
+      updatedAt: now,
+      origin: 'user',
+      locked: true,
+    }
+    // 来源信息跟着搬,方便以后回溯这条是从哪台机器/profile 来的
+    if (typeof source.sourceProfile === 'string' && source.sourceProfile !== '') {
+      entry.sourceProfile = source.sourceProfile
+    }
+    if (typeof source.sourceSessionId === 'string' && source.sourceSessionId !== '') {
+      entry.sourceSessionId = source.sourceSessionId
+    }
+    await this.organized.put(entry.id, entry)
+    // 搬完把原件从 raw 拿掉。放在 organized 写成功之后 —— 反过来的话,
+    // 中途失败就成了「流水没了、正式条目也没有」,那是最坏的结果。
+    await this.raw.delete(key)
+    return { ok: true, entry }
+  }
+
+  /**
    * 用一批条目整表替换 organized。AI 整理确认后保存走这条。
    *
    * 实现是「先删后写」而不是「diff 后增量」:整理会改 id、合并多条、

@@ -12,7 +12,7 @@
  * @module @xeraph627/dsh-global-memory/src/organize
  */
 
-import { CATEGORIES, normalizeCategory, normalizeText, scanSecrets, MAX_TEXT_CHARS } from './pure.js'
+import { CATEGORIES, normalizeCategory, normalizeForCompare, normalizeText, scanSecrets, similarity, MAX_TEXT_CHARS } from './pure.js'
 
 /** 一次整理最多把一个条目写多长。比 MAX_TEXT_CHARS 松一点,合并后的条目本来就长。 */
 export const ORGANIZE_MAX_ENTRY_CHARS = MAX_TEXT_CHARS
@@ -218,42 +218,173 @@ export function parseOrganizeResult(text, categories) {
 }
 
 /**
- * 计算草稿相对现状的差异,给用户核对用。
+ * 判定「这一条算不算被改写」的相似度下限。
+ *
+ * 0.55 是试出来的:低于它多半是两条不同的记忆(模型只是用了相近的句式),
+ * 高于它通常是同一条被润色、合并或补充。完全相等另有分支,不走这里。
+ *
+ * 单靠这个阈值不够 —— 短句一改词相似度就掉到 0.4 上下(「项目在 D 盘」
+ * vs「项目路径是 D 盘」只有 0.40),而它们显然同一条。所以另有一条
+ * 包含关系判定兜底,见 isRewriteOf。
+ */
+export const REWRITE_THRESHOLD = 0.55
+
+/**
+ * 判断一条新正文是不是某条旧正文的改写。
+ *
+ * 两道判定,满足任一即算:
+ * 1. 相似度够高(Dice 系数 >= 阈值);
+ * 2. **一方包含另一方**且较短的那方不太短 —— 模型改写短句时常常是
+ *    「加几个字」或「删几个字」,Dice 系数对这种变化很敏感,但包含关系
+ *    是确凿的同源信号。「项目在 D 盘」被改写成「项目路径是 D 盘」不满足
+ *    包含,但「用户喜欢吃大白饭」→「用户喜欢吃大白饭,每天三顿」满足。
+ *
+ * 较短方的长度下限(4 个字)是防「好」这种字出现在两条无关记忆里就误判。
+ *
+ * @param {string} a 新正文
+ * @param {string} b 旧正文
+ * @returns {boolean} 是否算改写
+ */
+function isRewriteOf(a, b) {
+  const na = normalizeForCompare(a)
+  const nb = normalizeForCompare(b)
+  if (na === '' || nb === '') return false
+  if (na === nb) return true
+  const shorter = na.length <= nb.length ? na : nb
+  const longer = na.length <= nb.length ? nb : na
+  if (shorter.length >= 4 && longer.includes(shorter)) return true
+  return similarity(a, b) >= REWRITE_THRESHOLD
+}
+
+/**
+ * 逐条标注草稿相对现状的变化,给界面做高亮用。
+ *
+ * 为什么要逐条:原来只返回四个数字,用户得自己在页面上翻来翻去比对,
+ * 条目一多根本看不出哪条被改过。数字告诉你「改了 5 条」,但说不出
+ * 是哪 5 条,那这个数字就没法用来核对。
+ *
+ * 每条草稿会被打上 `change`:
+ * - `added`    现有没有的新条目
+ * - `rewritten` 能对上某条旧的,但文字不同(模型改写过)
+ * - `kept`     和旧的一字不差
+ *
+ * 另外单独给出 `removedEntries` —— 被删掉的旧条目。它们不在草稿里,
+ * 只能从「现状」那一侧算出来。
  *
  * @param {Array<{text:string,category?:string}>} draft 草稿条目
- * @param {Array<{text:string,category?:string,locked?:boolean}>} current 当前正式条目
+ * @param {Array<{id?:string,text:string,category?:string,locked?:boolean}>} current 当前正式条目
  * @param {Array<{ name: string, label: string }>} [categories] 当前分类表
- * @returns {{ added: number, kept: number, removed: number, lockedKept: number, byCategory: Record<string, number> }}
+ * @returns {{
+ *   added: number, kept: number, rewritten: number, removed: number, lockedKept: number,
+ *   byCategory: Record<string, number>,
+ *   entries: Array<{ text: string, category: string, change: string, matchedText?: string, score?: number, categoryChanged?: boolean }>,
+ *   removedEntries: Array<{ text: string, category: string, locked: boolean }>
+ * }}
  */
 export function diffOrganize(draft, current, categories) {
   const draftList = Array.isArray(draft) ? draft : []
   const currentList = Array.isArray(current) ? current : []
-  const currentTexts = new Set(currentList.map((e) => (typeof e?.text === 'string' ? e.text.trim() : '')).filter(Boolean))
+  const clean = (v) => (typeof v === 'string' ? v.trim() : '')
+
+  // 现状按正文索引:一字不差的那些直接命中,不用算相似度
+  /** @type {Map<string, object>} */
+  const currentByText = new Map()
+  for (const entry of currentList) {
+    const text = clean(entry?.text)
+    if (text !== '' && !currentByText.has(text)) currentByText.set(text, entry)
+  }
+
+  /** 已被某条草稿「认领」的旧条目正文,防止一条旧记忆被两条草稿重复对上 */
+  const claimed = new Set()
 
   let added = 0
   let kept = 0
+  let rewritten = 0
   const byCategory = {}
+
+  /** @type {Array<{ text: string, category: string, change: string, matchedText?: string, score?: number, categoryChanged?: boolean }>} */
+  const entries = []
+
   for (const entry of draftList) {
-    const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+    const text = clean(entry?.text)
     if (text === '') continue
-    if (currentTexts.has(text)) kept += 1
-    else added += 1
-    const cat = normalizeCategory(entry?.category, categories)
-    byCategory[cat] = (byCategory[cat] || 0) + 1
+    const category = normalizeCategory(entry?.category, categories)
+    byCategory[category] = (byCategory[category] || 0) + 1
+
+    const exact = currentByText.get(text)
+    if (exact !== undefined) {
+      kept += 1
+      claimed.add(text)
+      entries.push({
+        text,
+        category,
+        change: 'kept',
+        matchedText: text,
+        // 正文没变但分类换了,这也是「改了」,界面该标出来
+        categoryChanged: normalizeCategory(exact?.category, categories) !== category,
+      })
+      continue
+    }
+
+    // 找不到一字不差的,就在还没被认领的旧条目里找最像的那条。
+    // 用 isRewriteOf 而不是直接比阈值:短句改几个字相似度会掉到 0.4 上下,
+    // 只按阈值判会把它们全当成「新增」,用户就看不到这些改写了。
+    let best = null
+    for (const old of currentList) {
+      const oldText = clean(old?.text)
+      if (oldText === '' || claimed.has(oldText)) continue
+      if (!isRewriteOf(text, oldText)) continue
+      const score = similarity(text, oldText)
+      if (best === null || score > best.score) {
+        best = { text: oldText, score, entry: old }
+      }
+    }
+
+    if (best !== null) {
+      rewritten += 1
+      claimed.add(best.text)
+      entries.push({
+        text,
+        category,
+        change: 'rewritten',
+        matchedText: best.text,
+        score: Math.round(best.score * 100) / 100,
+        categoryChanged: normalizeCategory(best.entry?.category, categories) !== category,
+      })
+    } else {
+      added += 1
+      entries.push({ text, category, change: 'added' })
+    }
   }
 
-  const draftTexts = new Set(draftList.map((e) => (typeof e?.text === 'string' ? e.text.trim() : '')).filter(Boolean))
-  let removed = 0
+  // 没被任何草稿认领的旧条目 = 被删掉的
+  /** @type {Array<{ text: string, category: string, locked: boolean }>} */
+  const removedEntries = []
   let lockedKept = 0
   for (const entry of currentList) {
-    const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
-    if (text === '') continue
-    if (draftTexts.has(text)) continue
-    if (entry?.locked === true) lockedKept += 1
-    else removed += 1
+    const text = clean(entry?.text)
+    if (text === '' || claimed.has(text)) continue
+    if (entry?.locked === true) {
+      lockedKept += 1
+      continue
+    }
+    removedEntries.push({
+      text,
+      category: normalizeCategory(entry?.category, categories),
+      locked: false,
+    })
   }
 
-  return { added, kept, removed, lockedKept, byCategory }
+  return {
+    added,
+    kept,
+    rewritten,
+    removed: removedEntries.length,
+    lockedKept,
+    byCategory,
+    entries,
+    removedEntries,
+  }
 }
 
 /**

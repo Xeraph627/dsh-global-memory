@@ -1073,3 +1073,56 @@ test('导出的内容能原样导回来', async () => {
   const texts = previewBody.entries.map((e) => e.text).sort()
   assert.deepEqual(texts, ['第一条要备份的', '第二条要备份的'])
 })
+// ---------- 手动晋升 ----------
+
+test('/promote 把流水移进正式条目', async () => {
+  const { routes } = await boot()
+  // 先造一条 raw:导入落 raw
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '待晋升的一条', category: 'fact' }] },
+  })
+  const raw = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(raw.rows.length, 1)
+
+  const out = await call(routes, '/dsh-global-memory-api/promote', {
+    method: 'POST',
+    body: { id: raw.rows[0].id },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.entry.locked, true)
+
+  const organized = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.equal(organized.rows.length, 1)
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(rawAfter.rows.length, 0, '流水里要没了')
+})
+
+test('/promote 找不到 id 时 404', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/promote', {
+    method: 'POST',
+    body: { id: 'nope' },
+  })
+  assert.equal(out.status, 404)
+})
+
+test('/promote 重复时 409', async () => {
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '同一条内容', category: 'fact', sessionId: 's1', messageId: 'm1' },
+  })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '同一条内容', category: 'fact' }] },
+  })
+  const raw = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  const out = await call(routes, '/dsh-global-memory-api/promote', {
+    method: 'POST',
+    body: { id: raw.rows[0].id },
+  })
+  assert.equal(out.status, 409)
+})

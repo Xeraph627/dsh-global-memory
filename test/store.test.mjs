@@ -543,3 +543,65 @@ test('删除是彻底的:三张表都不留副本', async () => {
   assert.equal([...store.archive.entries()].length, 0)
   assert.equal(store.organized.get(w.id), undefined)
 })
+// ---------- 手动晋升 ----------
+
+test('promoteRaw 把流水搬进正式条目并锁住', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '值得留下的流水', category: 'fact' })
+  assert.equal(store.listRaw().length, 1)
+
+  const r = await store.promoteRaw(w.id)
+  assert.equal(r.ok, true)
+  assert.equal(r.entry.locked, true, '手动晋升要锁住,AI 整理不许改')
+  assert.equal(r.entry.origin, 'user', '来源记成用户确认的')
+  assert.equal(store.listRaw().length, 0, '原件要从流水里拿走')
+  assert.equal(store.listOrganized().length, 1)
+  assert.equal(store.listOrganized()[0].text, '值得留下的流水')
+})
+
+test('promoteRaw 可以顺带改正文和分类', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '原来的写法', category: 'fact' })
+  const r = await store.promoteRaw(w.id, { text: '改好的写法', category: 'rule' })
+  assert.equal(r.ok, true)
+  assert.equal(r.entry.text, '改好的写法')
+  assert.equal(r.entry.category, 'rule')
+})
+
+test('promoteRaw 正式层已有同一条时拒掉,不搬', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '重复的内容', category: 'fact', into: 'organized' })
+  const w = await store.write({ text: '重复的内容', category: 'fact' })
+  const r = await store.promoteRaw(w.id)
+  assert.equal(r.ok, false)
+  assert.equal(r.reason, REJECT.DUPLICATE)
+  assert.equal(store.listRaw().length, 1, '被拒时流水要留着,不能搬没了')
+})
+
+test('promoteRaw 空正文和密钥都挡住', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '一条正常的', category: 'fact' })
+  const empty = await store.promoteRaw(w.id, { text: '   ' })
+  assert.equal(empty.ok, false)
+  assert.equal(empty.reason, REJECT.EMPTY)
+
+  const secret = await store.promoteRaw(w.id, { text: 'key 是 sk-abcdefghijklmnopqrstuvwxyz012345' })
+  assert.equal(secret.ok, false)
+  assert.equal(secret.reason, REJECT.SECRET)
+  assert.equal(store.listRaw().length, 1, '被拒时什么都不该动')
+})
+
+test('promoteRaw 找不到 id 时返回 not-found', async () => {
+  const { store } = makeStore()
+  assert.equal((await store.promoteRaw('nope')).reason, 'not-found')
+  assert.equal((await store.promoteRaw('')).reason, 'missing-id')
+})
+
+test('promoteRaw 不会碰别的流水', async () => {
+  const { store } = makeStore()
+  const a = await store.write({ text: '要搬的', category: 'fact' })
+  await store.write({ text: '不搬的', category: 'fact' })
+  await store.promoteRaw(a.id)
+  assert.equal(store.listRaw().length, 1)
+  assert.equal(store.listRaw()[0].text, '不搬的')
+})

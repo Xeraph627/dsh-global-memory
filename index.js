@@ -878,6 +878,26 @@ export function apply(ctx, config) {
       `${name}: route/delete`,
     )
 
+    // --- 手动晋升:把一条待整理流水直接移进正式条目 ---
+    // 给「模型调不动」的时候用。不需要 AI,用户自己判断就够了。
+    ctx.effect(
+      () =>
+        route(webServer, '/promote', async (body) => {
+          const s = await needStore()
+          const id = typeof body?.id === 'string' ? body.id : ''
+          if (id === '') return { status: 400, body: { ok: false, error: 'missing-id' } }
+          const patch = {}
+          if (typeof body?.text === 'string') patch.text = body.text
+          if (typeof body?.category === 'string') patch.category = safeCategory(body.category, cfg.categories)
+          const r = await s.promoteRaw(id, patch)
+          if (r.ok) return { body: { ...r, stats: s.stats() } }
+          // not-found 是 404,其余是「这条内容不行」,用 409 让界面能分开说
+          const status = r.reason === 'not-found' || r.reason === 'missing-id' ? 404 : 409
+          return { status, body: r }
+        }),
+      `${name}: route/promote`,
+    )
+
     // --- AI 整理:第一步只生成草稿,绝不落盘 ---
 
     ctx.effect(

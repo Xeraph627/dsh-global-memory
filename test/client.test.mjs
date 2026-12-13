@@ -2073,3 +2073,182 @@ test('导出:空库时提示没东西可导,不生成文件', async () => {
   tree = React.render(section.Component({ close() {} }))
   assert.ok(textOf(tree).includes('没有条目'), '要说清楚为什么没导')
 })
+// ---------- 手动晋升按钮 ----------
+
+test('待整理页的卡片有「移入正式条目」,正式条目页没有', async () => {
+  const promotes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/promote')) {
+        promotes.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, entry: { id: 'r1', locked: true } })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'r1', text: '一条待整理的', category: 'fact', createdAt: 1 }],
+          stats: {}, generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 正式条目页:没有这个按钮
+  let tree = React.render(section.Component({ close() {} }))
+  let head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+  tree = React.render(section.Component({ close() {} }))
+  assert.equal(find(tree, (n) => n.type === 'button' && textOf(n).trim() === '移入正式条目').length, 0, '正式条目页不该有')
+
+  // 切到待整理页。
+  // 假 React 每次 render 都会重跑 effect(依赖 t 是每次新对象),所以
+  // 切页之后可能又触发一次 organized 的 load 把它覆盖掉。多点一次页签
+  // 并让它跑完,是测试环境的绕法,不是产品行为。
+  for (let attempt = 0; attempt < 3; attempt++) {
+    tree = React.render(section.Component({ close() {} }))
+    const rawTab = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-tab') && textOf(n).trim() === '待整理')[0]
+    await rawTab.props.onClick()
+    // 切成「展开」视图:紧凑视图下卡片藏在折叠组里,展开视图直接平铺,
+    // 省掉点开分类组这一步(那一步在假 React 里容易被重渲染吃掉)。
+    const fullBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '展开')[0]
+    if (fullBtn) await fullBtn.props.onClick()
+    React.render(section.Component({ close() {} }))
+    React.flushEffects()
+    await new Promise((r) => setTimeout(r, 40))
+    tree = React.render(section.Component({ close() {} }))
+    if (find(tree, (n) => n.type === 'button' && textOf(n).trim() === '移入正式条目').length > 0) break
+  }
+
+  tree = React.render(section.Component({ close() {} }))
+  head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  if (head) { await head.props.onClick(); await new Promise((r) => setTimeout(r, 10)) }
+
+  tree = React.render(section.Component({ close() {} }))
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '移入正式条目')[0]
+  assert.ok(btn, '待整理页要有这个按钮')
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(promotes.length, 1)
+  assert.equal(promotes[0].id, 'r1')
+})
+
+// ---------- 整理结果的变化标注 ----------
+
+test('整理草稿逐条标出变化,被删的条目单独列出来', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [
+            { text: '不变的一条', category: 'user' },
+            { text: '改写后的一条', category: 'fact' },
+            { text: '新加的一条', category: 'fact' },
+          ],
+          meta: {
+            diff: {
+              added: 1, kept: 1, rewritten: 1, removed: 1, lockedKept: 0,
+              byCategory: {},
+              entries: [
+                { text: '不变的一条', category: 'user', change: 'kept' },
+                { text: '改写后的一条', category: 'fact', change: 'rewritten', matchedText: '改写前的一条', score: 0.8 },
+                { text: '新加的一条', category: 'fact', change: 'added' },
+              ],
+              removedEntries: [{ text: '被模型删掉的一条', category: 'project', locked: false }],
+            },
+            restoredLocked: 0, droppedRaw: 0, includedRaw: 3,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const genBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '生成整理草稿')[0]
+  await genBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 30))
+
+  tree = React.render(section.Component({ close() {} }))
+  const text = textOf(tree)
+
+  // 摘要里要能看出「改写」这一类
+  assert.ok(text.includes('改写 1'), '摘要要报改写数')
+  // 每条都要有变化标签
+  const tags = find(tree, (n) => n.props.className && String(n.props.className).startsWith('gm-tag '))
+  const tagTexts = tags.map((n) => textOf(n))
+  assert.ok(tagTexts.includes('不变'), '不变的要标出来')
+  assert.ok(tagTexts.includes('改写'), '改写的要标出来')
+  assert.ok(tagTexts.includes('新增'), '新增的要标出来')
+  assert.ok(tagTexts.includes('将被删除'), '被删的要标出来')
+
+  // 改写那条要给出原文
+  assert.ok(text.includes('原来是:改写前的一条'), '改写要显示原文,不然没法核对')
+
+  // 被删条目单独成段
+  assert.ok(text.includes('模型删掉了 1 条'), '要单独列出被删的条目')
+  assert.ok(text.includes('被模型删掉的一条'), '被删条目正文要显示')
+  const keepBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '保留')[0]
+  assert.ok(keepBtn, '被删条目要有「保留」按钮')
+})
+
+test('点「保留」把被删条目加回草稿', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '留下的一条', category: 'user' }],
+          meta: {
+            diff: {
+              added: 0, kept: 1, rewritten: 0, removed: 1, lockedKept: 0, byCategory: {},
+              entries: [{ text: '留下的一条', category: 'user', change: 'kept' }],
+              removedEntries: [{ text: '差点被删的一条', category: 'fact', locked: false }],
+            },
+            restoredLocked: 0, droppedRaw: 0, includedRaw: 2,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  await find(tree, (n) => n.type === 'button' && textOf(n).trim() === '生成整理草稿')[0].props.onClick()
+  await new Promise((r) => setTimeout(r, 30))
+
+  tree = React.render(section.Component({ close() {} }))
+  const keepBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '保留')[0]
+  await keepBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const textareas = find(tree, (n) => n.type === 'textarea')
+  const values = textareas.map((t) => t.props.value)
+  assert.ok(values.includes('差点被删的一条'), '被保留下来的条目要回到草稿里')
+  const text = textOf(tree)
+  assert.ok(!text.includes('模型删掉了 1 条'), '保留之后那段要消失')
+})

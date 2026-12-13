@@ -181,3 +181,103 @@ test('reapplyLocked 补回来的锁定条目也按自定义表归一', () => {
   const out = reapplyLocked([], [{ text: '锁住的', category: 'persona', locked: true }], custom)
   assert.equal(out.entries[0].category, 'persona')
 })
+// ---------- 逐条变化标注 ----------
+
+test('diffOrganize 逐条标出新增/改写/不变', () => {
+  const current = [
+    { id: '1', text: '用户喜欢吃大白饭', category: 'user' },
+    { id: '2', text: '项目在 D 盘', category: 'project' },
+  ]
+  const draft = [
+    { text: '用户喜欢吃大白饭', category: 'user' },        // 一字不差
+    { text: '项目在 D 盘,不要动它', category: 'project' },  // 改写过(包含原文)
+    { text: '模型新加的一条', category: 'fact' },           // 新增
+  ]
+  const d = diffOrganize(draft, current)
+
+  assert.equal(d.kept, 1)
+  assert.equal(d.rewritten, 1)
+  assert.equal(d.added, 1)
+  assert.equal(d.entries.length, 3)
+  assert.equal(d.entries[0].change, 'kept')
+  assert.equal(d.entries[1].change, 'rewritten')
+  assert.equal(d.entries[1].matchedText, '项目在 D 盘', '改写要给出原文')
+  assert.ok(d.entries[1].score > 0.5, '要带相似度')
+  assert.equal(d.entries[2].change, 'added')
+})
+
+test('diffOrganize 单独列出被删掉的条目', () => {
+  const current = [
+    { id: '1', text: '留下的', category: 'user' },
+    { id: '2', text: '要被删掉的', category: 'fact' },
+  ]
+  const draft = [{ text: '留下的', category: 'user' }]
+  const d = diffOrganize(draft, current)
+
+  assert.equal(d.removed, 1)
+  assert.equal(d.removedEntries.length, 1)
+  assert.equal(d.removedEntries[0].text, '要被删掉的')
+  assert.equal(d.removedEntries[0].category, 'fact')
+})
+
+test('diffOrganize 锁定条目被删时不算进 removedEntries', () => {
+  // 锁定条目会被 reapplyLocked 补回草稿,不该出现在「将被删除」里吓人。
+  const current = [
+    { id: '1', text: '锁住的', category: 'user', locked: true },
+    { id: '2', text: '没锁的', category: 'fact' },
+  ]
+  const d = diffOrganize([], current)
+  assert.equal(d.lockedKept, 1, '只有那条标了 locked 的算')
+  assert.equal(d.removed, 1, '没锁的那条算被删')
+  assert.equal(d.removedEntries.length, 1)
+  assert.equal(d.removedEntries[0].text, '没锁的')
+})
+
+test('diffOrganize 认得出只换了分类', () => {
+  const current = [{ id: '1', text: '同一条内容', category: 'user' }]
+  const draft = [{ text: '同一条内容', category: 'rule' }]
+  const d = diffOrganize(draft, current)
+  assert.equal(d.entries[0].change, 'kept', '正文没变就是 kept')
+  assert.equal(d.entries[0].categoryChanged, true, '但要标出分类变了')
+})
+
+test('diffOrganize 一条旧条目只被一条草稿认领', () => {
+  // 模型把一条拆成两条时,不该两条都算「改写自同一条」。
+  const current = [{ id: '1', text: '用户喜欢吃大白饭', category: 'user' }]
+  const draft = [
+    { text: '用户喜欢吃大白饭', category: 'user' },
+    { text: '用户喜欢吃大白饭配咸菜', category: 'user' },
+  ]
+  const d = diffOrganize(draft, current)
+  assert.equal(d.kept, 1, '第一条一字不差')
+  assert.equal(d.added + d.rewritten, 1, '第二条要么算新增要么算改写,不能重复认领')
+})
+
+test('diffOrganize 空输入不炸', () => {
+  const d = diffOrganize([], [])
+  assert.equal(d.added, 0)
+  assert.equal(d.kept, 0)
+  assert.equal(d.rewritten, 0)
+  assert.equal(d.removed, 0)
+  assert.deepEqual(d.entries, [])
+  assert.deepEqual(d.removedEntries, [])
+})
+
+test('diffOrganize 认得出「加字」和「删字」式改写', () => {
+  // 短句改几个字,相似度会掉到 0.4 上下,只按阈值判会全当成新增。
+  // 包含关系兜底就是为了这种情况。
+  const current = [{ id: '1', text: '用户喜欢吃大白饭', category: 'user' }]
+  const d1 = diffOrganize([{ text: '用户喜欢吃大白饭,每天三顿', category: 'user' }], current)
+  assert.equal(d1.rewritten, 1, '加字要认出来')
+
+  const d2 = diffOrganize([{ text: '喜欢吃大白饭', category: 'user' }], current)
+  assert.equal(d2.rewritten, 1, '删字也要认出来')
+})
+
+test('diffOrganize 不把两条无关的短记忆误判成改写', () => {
+  const current = [{ id: '1', text: '用户喜欢吃大白饭', category: 'user' }]
+  const d = diffOrganize([{ text: '项目在 D 盘', category: 'project' }], current)
+  assert.equal(d.rewritten, 0, '完全无关的两条不能算改写')
+  assert.equal(d.added, 1)
+  assert.equal(d.removed, 1)
+})
