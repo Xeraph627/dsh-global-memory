@@ -1,6 +1,6 @@
 {
   "name": "@xeraph627/dsh-global-memory",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DeepSeek Harness 长期记忆插件：跨会话、跨 profile 共享的记忆库，模型可主动写入、可检索，AI 整理把流水记忆归并成分类条目。",
   "icon": "icon.svg",
   "type": "module",

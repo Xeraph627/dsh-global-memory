@@ -2252,3 +2252,28 @@ test('点「保留」把被删条目加回草稿', async () => {
   const text = textOf(tree)
   assert.ok(!text.includes('模型删掉了 1 条'), '保留之后那段要消失')
 })
+
+// ---------- 文案完整性 ----------
+
+test('中英两套文案的 key 一一对应', async () => {
+  // 少一个 key 的后果不是留白,是界面上直接显示 `opt.categories` 这种原文
+  // —— t() 找不到就返回 key 本身。所以这条必须锁住。
+  const fs = await import('node:fs/promises')
+  const src = await fs.readFile(new URL('../client.js', import.meta.url), 'utf8')
+  const zhStart = src.indexOf('      zh: {')
+  const enStart = src.indexOf('      en: {')
+  assert.ok(zhStart > 0 && enStart > zhStart, '找不到 DICT 的两套文案')
+  const zhBlock = src.slice(zhStart, enStart)
+  const enEnd = src.indexOf('\n      },\n    }', enStart)
+  const enBlock = src.slice(enStart, enEnd > 0 ? enEnd : src.length)
+
+  const keys = (block) => [...block.matchAll(/^\s*'([a-zA-Z][\w.]*)':/gm)].map((m) => m[1])
+  const zh = keys(zhBlock)
+  const en = keys(enBlock)
+
+  const missingInEn = zh.filter((k) => !en.includes(k))
+  const missingInZh = en.filter((k) => !zh.includes(k))
+  assert.deepEqual(missingInEn, [], '英文缺的 key:' + missingInEn.join(', '))
+  assert.deepEqual(missingInZh, [], '中文缺的 key:' + missingInZh.join(', '))
+  assert.equal(zh.length, en.length, '两边 key 数要一致')
+})

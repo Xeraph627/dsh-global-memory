@@ -287,10 +287,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-optblock{display:flex;flex-direction:column;gap:6px}',
       '.gm-select{font:inherit;font-size:12px;padding:4px 8px;border-radius:6px;max-width:320px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       // 分类表编辑器:每行「名字 + 显示名 + 删」
+      // 宽度都用 flex 分配,不写死像素 —— 设置弹窗窄的时候(尤其英文
+      // 文案更长),写死 120px + 200px 会把 × 按钮挤出容器外。
       '.gm-catlist{display:flex;flex-direction:column;gap:4px}',
-      '.gm-catrow{display:flex;gap:6px;align-items:center}',
-      '.gm-catname{width:120px;flex:none;font-family:ui-monospace,Consolas,monospace;font-size:11px}',
-      '.gm-catlabel{flex:1 1 auto;max-width:200px}',
+      '.gm-catrow{display:flex;gap:6px;align-items:center;min-width:0}',
+      '.gm-catname{flex:0 1 96px;min-width:60px;font-family:ui-monospace,Consolas,monospace;font-size:11px}',
+      '.gm-catlabel{flex:1 1 auto;min-width:0}',
+      '.gm-catrow>.gm-btn{flex:none}',
     ]
 
     /** 注入一次样式表,带标记避免重复。 */
@@ -672,6 +675,22 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.raw.keep': 'Keep as is',
         'opt.raw.delete': 'Delete (not recoverable)',
         'opt.raw.deleteWarn': 'Deletion is permanent. Archive can be recovered; do not pick this unless you are sure.',
+        'opt.categories': 'Memory categories',
+        'opt.categoriesHint': 'Existing entries are not migrated when you change this: a category missing from the new list shows as "Other", and you can fix each entry above. Empty = the six built-in categories.',
+        'opt.categoriesReset': 'Restore built-in categories',
+        'opt.categoriesAdd': 'Add a category',
+        'opt.categoriesName': 'Name (lowercase)',
+        'opt.categoriesLabel': 'Display name',
+        'opt.categoriesRemove': 'Remove',
+        'opt.categoriesNeedOne': 'Keep at least one category.',
+        'opt.categoriesBadName': 'A category name starts with a lowercase letter, then lowercase letters, digits, - or _.',
+        'opt.allowNewCategories': 'Let the model add new category names',
+        'opt.allowNewCategoriesHint': 'When on, the model may use names outside the list. More flexible, but categories can fragment over time: one meaning written several ways.',
+        'opt.modelFollow': 'Follow current default',
+        'opt.modelFollowHint': 'Follows your current default model: {model}',
+        'opt.modelUnavailable': 'The host exposes no model catalog, so this must be typed by hand.',
+        'opt.modelNoModels': 'No model catalog available.',
+        'opt.modelManual': 'Type it by hand',
         'opt.organizeModel': 'Model used for AI organize',
         'opt.organizeModelHint': 'Empty = follow your current session default.',
         'opt.organizeProvider': 'Provider',
