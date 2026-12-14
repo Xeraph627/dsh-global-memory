@@ -1,1 +1,1 @@
-![记忆库分三层，正式记忆注入会话，待整理流水和归档不注入](preview.svg)
+![On the left, the global memory library with its three tabs and entries: a locked organized entry feeds through an arrow into the system prompt at the top of the session on the right, while entries the model records itself go to Pending and become organized only after review](preview.svg)
