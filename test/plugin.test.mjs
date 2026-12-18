@@ -429,3 +429,206 @@ test('store 打不开时工具报可读错误而不是抛', async () => {
   assert.equal(r.ok, false)
   assert.ok(r.message.includes('后端没挂'), `错误信息要带上原因: ${r.message}`)
 })
+
+// ---------- 自动召回 ----------
+
+/** 造一条「用户说的话」,形状对齐宿主 createUserMessage 的产物。 */
+function userMessage(text) {
+  return { role: 'user', content: [{ type: 'text', text }], source: { kind: 'user' } }
+}
+
+/**
+ * 一条够长的「占位」记忆,用来把首轮注入预算吃掉。
+ *
+ * 必须超过 `renderMemoryBlock` 的下限 200 字(它内部有 `Math.max(200, budget)`,
+ * 所以把 injectBudgetChars 设成 120 其实会被抬回 200)。放 `user` 分类是因为
+ * 分桶顺序是 user → project → rule → … → other,它排第一才能先吃掉预算。
+ */
+const FILLER_TEXT =
+  '这是一条会占满首轮预算的无关记忆,里面塞满很多字让预算在第一个分类就用完,后面全都装不下。'.repeat(4)
+
+/**
+ * 跑一次 pre-step。
+ *
+ * `agent/pre-step` 上挂了三个 handler:hint(带 prepend)、recall(带 prepend)、
+ * 清 limiter(不带 options)。**hint 注册在 recall 之前**,所以取「带 prepend
+ * 的最后一个」才是召回那个 —— 取第一个会拿到 hint,测出来的行为完全对不上。
+ *
+ * @param {any} h makeCtx() 的产物
+ * @param {{ session?: string, step?: number, turn?: number, messages?: any[] }} options
+ * @returns {Promise<any>} 决策
+ */
+async function runRecall(h, options = {}) {
+  const session = options.session || 'recall-session'
+  const messages = options.messages || []
+  const ls = listenerOf(h.listeners, 'agent/pre-step')
+  const prepended = ls.filter((l) => l.options?.prepend === true)
+  assert.equal(prepended.length, 2, '应当有 hint 和 recall 两个 prepend 监听器')
+  const handler = prepended[prepended.length - 1].handler
+  const decision = { kind: 'proceed', messages: [...messages] }
+  return handler(
+    {
+      agent: { session: { id: session } },
+      turn: options.turn ?? 1,
+      step: options.step ?? 1,
+      messages,
+      signal: { aborted: false },
+    },
+    async () => decision,
+  )
+}
+
+test('autoRecall 关闭时不召回(默认行为)', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+
+  // 塞一条本来会被召回的记忆,但首轮预算装满它之后仍不该有召回消息
+  seedOrganized(h, '图库维护时,meme_update 只改索引里的分类和描述。', 'rule', { id: 'r1' })
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  assert.equal(out.messages.length, 1, 'autoRecall 默认关,不该追加任何消息')
+})
+
+test('autoRecall 打开时,按话题召回并追加一条上下文消息', async () => {
+  const h = makeCtx()
+  // 预算刻意设小:让首轮只装得下 user 分类里那条长的,rule 那条留给召回补。
+  // (分桶顺序是 user → project → rule → … → other,所以 filler 要放 user 才
+  //  能先吃掉预算,放 other 的话它在最后,前面的 target 反而先被装进去。)
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+
+  // 先走一次 assemble,让首轮注入集合算出来
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const injectedSection = await asm(assembly, { agent: { session: { id: 'recall-session' } } }, async () => assembly)
+  assert.ok(!injectedSection.sections[0].text.includes('meme_update'), '前提:target 没进首轮注入')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1, `应当追加一条召回消息,实际 ${injected.length}`)
+  assert.ok(injected[0].content[0].text.includes('meme_update'), '召回正文要带上命中的条目')
+  assert.ok(injected[0].content[0].text.includes('过时'), '要声明可能过时')
+})
+
+test('autoRecall 不重复召回首轮已经注入过的条目', async () => {
+  const h = makeCtx()
+  // 预算给大,首轮就把那条装进去
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 20000 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const injectedSection = await asm(assembly, { agent: { session: { id: 'recall-session' } } }, async () => assembly)
+  assert.ok(injectedSection.sections[0].text.includes('meme_update'), '前提:这条已经进了首轮注入')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 0, '已经在系统提示里的条目不该再补一遍')
+})
+
+test('autoRecall 跳过太短的消息', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, recallMinPromptChars: 6 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述。', 'rule', { id: 'target' })
+  const out = await runRecall(h, { messages: [userMessage('继续')] })
+  const injected = out.messages.filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 0, '短消息不检索')
+})
+
+test('autoRecall 只在第一步召回,同一轮后续步骤不重复注入', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述。', 'rule', { id: 'target' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  await asm(assembly, { agent: { session: { id: 'recall-session' } } }, async () => assembly)
+
+  const first = await runRecall(h, { messages: [userMessage('图库怎么维护')], step: 1 })
+  assert.equal(first.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND).length, 1)
+
+  const second = await runRecall(h, { messages: [userMessage('图库怎么维护')], step: 2 })
+  assert.equal(
+    second.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND).length,
+    0,
+    '第 2 步不该再召回',
+  )
+})
+
+test('autoRecall 不会把自己注入的内容当成用户查询', async () => {
+  // 关键回归:上一轮召回的内容会留在消息历史里,如果把它也当查询,
+  // 就会自己检索自己,越滚越偏。
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述。', 'rule', { id: 'target' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  await asm(assembly, { agent: { session: { id: 'recall-session' } } }, async () => assembly)
+
+  const injectedBefore = {
+    role: 'user',
+    content: [{ type: 'text', text: '【可能相关的记忆】图库维护时,meme_update 只修改索引里的分类和描述。' }],
+    source: { kind: plugin.internals.RECALL_KIND },
+  }
+  // 历史里只有注入内容、没有真正的用户消息 → 取不到查询 → 不召回
+  const out = await runRecall(h, { messages: [injectedBefore] })
+  assert.equal(
+    out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND).length,
+    0,
+    '注入内容不能当查询',
+  )
+})
+
+test('userTextOf 取最后一条用户消息', () => {
+  const messages = [userMessage('第一句'), userMessage('第二句')]
+  assert.equal(plugin.internals.userTextOf(messages), '第二句')
+})
+
+test('userTextOf 跳过本插件注入的消息', () => {
+  const messages = [
+    userMessage('真的用户消息'),
+    { role: 'user', content: [{ type: 'text', text: '注入的' }], source: { kind: plugin.internals.RECALL_KIND } },
+    { role: 'user', content: [{ type: 'text', text: '提示的' }], source: { kind: plugin.internals.HINT_KIND } },
+  ]
+  assert.equal(plugin.internals.userTextOf(messages), '真的用户消息')
+})
+
+test('userTextOf 对空输入和非数组都不抛', () => {
+  assert.equal(plugin.internals.userTextOf([]), '')
+  assert.equal(plugin.internals.userTextOf(null), '')
+  assert.equal(plugin.internals.userTextOf([{ role: 'assistant', content: [{ type: 'text', text: 'x' }] }]), '')
+})
+
+test('Config 默认值:autoRecall 关,阈值与条数有合理默认', () => {
+  const parsed = plugin.readConfig(plugin.Config({}))
+  assert.equal(parsed.autoRecall, false, '自动召回默认必须关:它会改变模型行为')
+  assert.equal(parsed.recallMaxResults, 3)
+  assert.equal(parsed.recallMinScore, 0.25)
+  assert.equal(parsed.recallMinPromptChars, 4)
+})
+
+test('recallMinScore 越界会被夹回 0..1', () => {
+  const low = plugin.readConfig(plugin.Config({ recallMinScore: -5 }))
+  const high = plugin.readConfig(plugin.Config({ recallMinScore: 99 }))
+  assert.equal(low.recallMinScore, 0)
+  assert.equal(high.recallMinScore, 1)
+})
+
+test('recallMaxResults 越界会被夹回 1..10', () => {
+  assert.equal(plugin.readConfig(plugin.Config({ recallMaxResults: 0 })).recallMaxResults, 3, '0 视为没填,用默认')
+  assert.equal(plugin.readConfig(plugin.Config({ recallMaxResults: 999 })).recallMaxResults, 10)
+})

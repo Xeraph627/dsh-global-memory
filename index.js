@@ -22,7 +22,9 @@ import {
   CATEGORY_LABELS,
   DEFAULT_MAX_WRITES_PER_TURN,
   MAX_HINT_CHARS,
+  bucketByCategory,
   categoryNames,
+  extractTextFromBlocks,
   normalizeCategoryList,
   renderHint,
   renderMemoryBlock,
@@ -39,6 +41,15 @@ import {
   buildOrganizePrompt,
 } from './src/organize.js'
 import { parseLegacyMemory } from './src/import.js'
+import {
+  RECALL_DEFAULT_MAX,
+  RECALL_DEFAULT_MAX_CHARS,
+  RECALL_DEFAULT_MIN_QUERY_CHARS,
+  RECALL_DEFAULT_MIN_SCORE,
+  buildIndex,
+  renderRecallBlock,
+  selectRecall,
+} from './src/recall.js'
 import { MemoryStore, REJECT, WriteLimiter } from './src/store.js'
 
 /** Cordis 插件名,同时是 source.kind 与日志标签。 */
@@ -66,6 +77,40 @@ const HINT_KIND = name
 
 /** 注入内容的 form。'notice' 走 ModelFacingContent,按面向模型的样式渲染。 */
 const HINT_FORM = 'notice'
+
+/**
+ * 自动召回的 source.kind。
+ *
+ * 和 HINT_KIND 分开:一个是「记忆库有更新」的计数提示,一个是「按本轮话题
+ * 捞出来的条目」,界面上该显示成两种不同的东西,排查问题时也能一眼分开。
+ */
+const RECALL_KIND = `${name}/recall`
+
+/**
+ * 从本轮认领的消息里取最后一条用户正文,当检索用的查询。
+ *
+ * 取**最后一条**而不是拼接:用户连发几条时,最新那句才代表当前话题。
+ * 拼起来会把已经过气的上下文也带进查询,稀释掉真正在聊的东西。
+ *
+ * 只认 `source.kind` 不是本插件注入的那种 —— 否则上一轮召回的内容会被
+ * 当成本轮的查询,自己检索自己,越滚越偏。
+ *
+ * @param {Array<any>} messages 本轮消息
+ * @returns {string} 查询正文(空串 = 没找到)
+ */
+function userTextOf(messages) {
+  if (!Array.isArray(messages)) return ''
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]
+    if (!message || message.role !== 'user') continue
+    const kind = message.source?.kind
+    // 自己注入的东西不算用户说的话
+    if (kind === HINT_KIND || kind === RECALL_KIND) continue
+    const text = extractTextFromBlocks(message.content)
+    if (text !== '') return text
+  }
+  return ''
+}
 
 /**
  * 插件配置。只放开关和阈值 —— 正文永远不进这里。
@@ -145,6 +190,34 @@ export const Config = z.object({
       '允许 AI 在写入时使用分类表里没有的新分类名。关着(默认)时,表外的分类会被归到 other。' +
         '开着更灵活,但分类可能慢慢碎片化 —— 同一个意思被写成好几个名字。',
     ),
+  autoRecall: z
+    .boolean()
+    .default(false)
+    .volatile()
+    .description(
+      '每轮对话开始时,按你这轮说的话去记忆库里检索,把相关的正式条目补进上下文。' +
+        '用于「模型自己没想到要查、但库里确实有」的情况。关着(默认)时只有首轮注入。',
+    ),
+  recallMaxResults: z
+    .number()
+    .default(RECALL_DEFAULT_MAX)
+    .volatile()
+    .description('自动召回每轮最多补几条。3 条左右比较合适:再多就是噪声。'),
+  recallMinScore: z
+    .number()
+    .default(RECALL_DEFAULT_MIN_SCORE)
+    .volatile()
+    .description(
+      '自动召回的相似度阈值(0-1)。低于它的条目不会注入。默认 0.25 是按真实记忆库标定的;' +
+        '调低会多召回但可能夹带无关条目,调高会漏。',
+    ),
+  recallMinPromptChars: z
+    .number()
+    .default(RECALL_DEFAULT_MIN_QUERY_CHARS)
+    .volatile()
+    .description(
+      '消息短于这个字数就不做召回。「继续」「好」「嗯」这类消息检索出来没有意义,白白花时间。',
+    ),
 })
 
 /**
@@ -218,6 +291,17 @@ export function readConfig(config) {
     // 分类表。归一化在这里做一次,后面各处直接读 cfg.categories。
     categories: normalizeCategoryList(get('categories')),
     allowNewCategories: get('allowNewCategories') === true,
+    // 自动召回。每轮按用户这句话去库里捞相关条目补进上下文。
+    autoRecall: get('autoRecall') === true,
+    recallMaxResults: Math.max(1, Math.min(10, Math.floor(Number(get('recallMaxResults')) || RECALL_DEFAULT_MAX))),
+    recallMinScore: (() => {
+      const n = Number(get('recallMinScore'))
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : RECALL_DEFAULT_MIN_SCORE
+    })(),
+    recallMinPromptChars: Math.max(
+      0,
+      Math.min(200, Math.floor(Number(get('recallMinPromptChars')) || RECALL_DEFAULT_MIN_QUERY_CHARS)),
+    ),
   }
 }
 
@@ -993,6 +1077,15 @@ export function apply(ctx, config) {
       // 分类表:归一化之后再存,别把脏数据写进配置文件。
       // 传空数组表示「回到内置表」,存成 [] 让配置里保持干净。
       categories: (v) => (Array.isArray(v) && v.length > 0 ? normalizeCategoryList(v) : []),
+      // 自动召回
+      autoRecall: (v) => v === true,
+      recallMaxResults: (v) => Math.max(1, Math.min(10, Math.floor(Number(v) || 0) || RECALL_DEFAULT_MAX)),
+      recallMinScore: (v) => {
+        const n = Number(v)
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : RECALL_DEFAULT_MIN_SCORE
+      },
+      recallMinPromptChars: (v) =>
+        Math.max(0, Math.min(200, Math.floor(Number(v) || 0) || RECALL_DEFAULT_MIN_QUERY_CHARS)),
     }
 
     /**
@@ -1027,6 +1120,10 @@ export function apply(ctx, config) {
       organizedRawDisposition: cfg.organizedRawDisposition,
       organizeModel: cfg.organizeModel,
       organizeProvider: cfg.organizeProvider,
+      autoRecall: cfg.autoRecall,
+      recallMaxResults: cfg.recallMaxResults,
+      recallMinScore: cfg.recallMinScore,
+      recallMinPromptChars: cfg.recallMinPromptChars,
     })
 
     ctx.effect(
@@ -1306,6 +1403,17 @@ export function apply(ctx, config) {
   // ---------- 系统提示注入(首轮,按 session 冻结) ----------
 
   /**
+   * 每个 session 首轮真正注入进去的条目 id 集合。
+   *
+   * 自动召回要用它:**已经注入过的不要再召一遍**。首轮注入受预算限制,
+   * 只装得下前若干条,剩下的本来就不在上下文里 —— 那些才是召回该补的。
+   * 不做这个排除的话,每轮都会把系统提示里已经写着的东西再塞一次,又贵
+   * 又容易让模型以为重复出现的是两件不同的事。
+   * @type {Map<string, Set<string>>}
+   */
+  const frozenInjectedIds = new Map()
+
+  /**
    * 首轮注入正文。同一个会话算一次就不变 —— 这是前缀缓存能命中的前提。
    * @param {string|undefined} sessionId 会话 id
    * @returns {string} 注入文本(空串 = 不注入)
@@ -1316,12 +1424,53 @@ export function apply(ctx, config) {
     if (hit !== undefined) return hit
     if (store === null) return ''
     const rows = store.listOrganized()
-    const text =
-      rows.length === 0
-        ? ''
-        : renderMemoryBlock(rows, { budgetChars: cfg.injectBudgetChars, labels: CATEGORY_LABELS }).text
-    frozenInject.set(key, text)
-    return text
+    if (rows.length === 0) {
+      frozenInject.set(key, '')
+      frozenInjectedIds.set(key, new Set())
+      return ''
+    }
+    const rendered = renderMemoryBlock(rows, { budgetChars: cfg.injectBudgetChars, labels: CATEGORY_LABELS })
+    // renderMemoryBlock 只回文本和条数,不回「具体是哪几条」。所以按同一套
+    // 分桶顺序自己再走一遍,把装进去的 id 收下来 —— 顺序必须和它一致,
+    // 否则排除集合会和实际注入内容对不上。
+    frozenInjectedIds.set(key, includedIds(rows, cfg.injectBudgetChars))
+    frozenInject.set(key, rendered.text)
+    return rendered.text
+  }
+
+  /**
+   * 复算首轮注入会装下哪些条目。
+   *
+   * 逻辑必须和 `renderMemoryBlock` 里那段裁剪完全一致(按分类分桶、
+   * 逐条累加、装不下就停),否则「已注入集合」和实际注入内容会错位,
+   * 召回就会漏补或者重复补。
+   *
+   * @param {Array<object>} rows 正式条目
+   * @param {number} budget 字符预算
+   * @returns {Set<string>} 装进去的条目 id
+   */
+  function includedIds(rows, budget) {
+    const limit = Math.max(200, Number(budget) || 4000)
+    const buckets = bucketByCategory(rows)
+    /** @type {Set<string>} */
+    const ids = new Set()
+    let used = 0
+    let exhausted = false
+    for (const [cat, list] of buckets) {
+      if (exhausted) break
+      const head = `【${CATEGORY_LABELS[cat] || cat}】`
+      for (const row of list) {
+        const line = `- ${String(row.text || '').trim()}`
+        if (used + head.length + line.length + 1 > limit) {
+          exhausted = true
+          break
+        }
+        used += line.length + 1
+        if (typeof row.id === 'string') ids.add(row.id)
+      }
+      if (ids.size > 0) used += head.length + 1
+    }
+    return ids
   }
 
   /**
@@ -1430,6 +1579,68 @@ export function apply(ctx, config) {
     { prepend: true },
   )
 
+  // ---------- 自动召回(每轮按话题补相关条目) ----------
+
+  /**
+   * 每轮第一次进入前,按用户这轮说的话去库里捞相关条目补进上下文。
+   *
+   * 为什么在 `agent/pre-step` 而不是系统提示里:系统提示里的记忆块是按
+   * 会话冻结的(为了前缀缓存),每轮往里加东西等于每轮都让缓存失效。补成
+   * 一条消息则不影响前缀 —— 前缀只到系统提示为止,消息追加在后面。
+   *
+   * 为什么只看 `step === 1`:一轮里模型可能连调好几次工具,每次都会走
+   * pre-step。只在第一步召回,后面的步骤上下文里已经带着这条消息了。
+   *
+   * 为什么排除首轮已注入的条目:那些本来就在系统提示里,再补一遍纯属浪费,
+   * 还会让模型以为同一件事出现了两次。
+   */
+  ctx.on(
+    'agent/pre-step',
+    async ({ agent, step, messages, signal }, next) => {
+      const decision = await next()
+      if (decision?.kind === 'reject' || signal?.aborted) return decision
+      try {
+        if (!cfg.autoRecall || store === null || step !== 1) return decision
+
+        const sessionKey = sessionIdOf(agent?.session) ?? ''
+        // 首轮注入集合要在这里确保算过:如果本轮恰好是会话第一步,
+        // frozenBlockFor 已经被 system-prompt/assemble 调过了,但没被调过
+        // (比如那个钩子没挂上)也不能因此把全库都当成「没注入过」。
+        if (!frozenInjectedIds.has(sessionKey)) frozenBlockFor(sessionKey)
+        const already = frozenInjectedIds.get(sessionKey) || new Set()
+
+        const query = userTextOf(messages)
+        if (query.length < cfg.recallMinPromptChars) return decision
+
+        const pool = store.listOrganized().filter((row) => !already.has(row.id))
+        if (pool.length === 0) return decision
+
+        const picked = selectRecall(query, pool, {
+          max: cfg.recallMaxResults,
+          minScore: cfg.recallMinScore,
+          maxChars: RECALL_DEFAULT_MAX_CHARS,
+          index: buildIndex(pool),
+        })
+        if (picked.rows.length === 0) return decision
+
+        const text = renderRecallBlock(picked.rows, { labels: CATEGORY_LABELS })
+        if (text === '') return decision
+
+        logger.info?.(`[${name}] 自动召回 ${picked.rows.length} 条(候选 ${picked.considered} 条)`)
+        const message = createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: RECALL_KIND, form: HINT_FORM },
+        })
+        // 必须 spread:要保住 startsRequestSeries 等既有字段
+        return { ...decision, messages: [...(decision.messages ?? []), message] }
+      } catch (error) {
+        logger.error?.(`[${name}] 自动召回失败,跳过: ${error instanceof Error ? error.message : String(error)}`)
+        return decision
+      }
+    },
+    { prepend: true },
+  )
+
   /**
    * 回收旧回合的写入计数。
    *
@@ -1452,10 +1663,11 @@ export function apply(ctx, config) {
   // 插件卸载:清缓存
   ctx.effect(() => () => {
     frozenInject.clear()
+    frozenInjectedIds.clear()
     hintWatermark.clear()
     limiter.clear()
   }, `${name}: caches`)
 }
 
 /** 诊断/测试用的只读导出。 */
-export const internals = { DOMAIN_NAME, HINT_KIND, HINT_FORM, sessionIdOf }
+export const internals = { DOMAIN_NAME, HINT_KIND, HINT_FORM, RECALL_KIND, sessionIdOf, userTextOf }

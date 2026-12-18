@@ -479,6 +479,15 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.autoMemoryHint': '开着时模型可以主动调用记忆工具写入「待整理」。关着时只有你点「记住」才会写入。',
         'opt.hintEnabled': '中途写入时提醒模型',
         'opt.hintEnabledHint': '会话进行中新记忆产生时,下一步之前补一条只报条数的短提示。关掉则完全静默。',
+        'opt.autoRecall': '按话题自动补相关记忆',
+        'opt.autoRecallHint':
+          '每轮对话开始时,按你这轮说的话去记忆库里检索,把相关的正式条目补进上下文。首轮已经注入过的不会重复补。关着时模型得自己想到去查。',
+        'opt.recallMaxResults': '自动召回最多补几条',
+        'opt.recallMaxResultsHint': '2-3 条强相关的胜过 5 条勉强沾边的。',
+        'opt.recallMinScore': '自动召回的相似度阈值',
+        'opt.recallMinScoreHint': '0 到 1。低于它的条目不注入。默认 0.25 是按真实记忆库标定的,调低会多召回但可能夹带无关内容。',
+        'opt.recallMinPromptChars': '短于多少字不召回',
+        'opt.recallMinPromptCharsHint': '「继续」「好」这类消息检索出来没有意义,跳过能省一次检索。',
         'opt.injectBudgetChars': '注入系统的记忆字数上限',
         'opt.injectBudgetCharsHint': '超出部分按分类整块裁掉。调大会多占上下文。',
         'opt.maxWritesPerTurn': '每回合最多写入条数',
@@ -665,6 +674,16 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.autoMemoryHint': 'When on, the model may call the memory tools on its own. When off, only your "Remember" click writes anything.',
         'opt.hintEnabled': 'Nudge the model after mid-session writes',
         'opt.hintEnabledHint': 'Adds a short count-only hint before the next step. Off means completely silent.',
+        'opt.autoRecall': 'Pull in related memories by topic',
+        'opt.autoRecallHint':
+          'Before each turn, searches the memory library with what you just said and injects the matching entries. Entries already in the first-turn injection are skipped. Off means the model has to think of searching on its own.',
+        'opt.recallMaxResults': 'Max entries per recall',
+        'opt.recallMaxResultsHint': 'Two or three strong matches beat five weak ones.',
+        'opt.recallMinScore': 'Recall similarity threshold',
+        'opt.recallMinScoreHint':
+          '0 to 1. Entries below it are not injected. The default 0.25 is calibrated against a real library; lower means more recall but more noise.',
+        'opt.recallMinPromptChars': 'Skip recall under this length',
+        'opt.recallMinPromptCharsHint': 'Short messages like "ok" or "go on" produce meaningless searches.',
         'opt.injectBudgetChars': 'Memory characters injected into the system prompt',
         'opt.injectBudgetCharsHint': 'Overflow is trimmed by whole category. Larger values cost more context.',
         'opt.maxWritesPerTurn': 'Max writes per turn',
@@ -1935,7 +1954,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       }
 
       /** 一行数字输入。失焦才提交,避免边打字边发请求。 */
-      const number = (key, label, hint, min, max) => {
+      const number = (key, label, hint, min, max, step) => {
         const tagged = nextOnly.includes(key)
         return React.createElement(
           'div',
@@ -1956,6 +1975,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             type: 'number',
             min,
             max,
+            // 阈值这类字段要小数:默认 step=1 时浏览器会把 0.25 判为非法。
+            step: step === undefined ? undefined : step,
             value: String(ed[key] === undefined ? '' : ed[key]),
             disabled: busy,
             onChange: (e) => {
@@ -2157,6 +2178,17 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
         toggle('autoMemory', t('opt.autoMemory'), t('opt.autoMemoryHint')),
         toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
+        toggle('autoRecall', t('opt.autoRecall'), t('opt.autoRecallHint')),
+        // 召回的三个旋钮只在开关打开时才有意义,关着时藏起来省得干扰视线。
+        ed.autoRecall === true
+          ? number('recallMaxResults', t('opt.recallMaxResults'), t('opt.recallMaxResultsHint'), 1, 10)
+          : null,
+        ed.autoRecall === true
+          ? number('recallMinScore', t('opt.recallMinScore'), t('opt.recallMinScoreHint'), 0, 1, 0.05)
+          : null,
+        ed.autoRecall === true
+          ? number('recallMinPromptChars', t('opt.recallMinPromptChars'), t('opt.recallMinPromptCharsHint'), 0, 200)
+          : null,
         number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
         number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
         React.createElement(CategoriesEditor, {

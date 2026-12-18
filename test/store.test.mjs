@@ -117,6 +117,43 @@ test('search 换行/大小写不敏感', async () => {
   assert.equal(store.search({ text: 'PATH' }).total, 1)
 })
 
+test('search 中文改写走词法兜底,不再 0 命中', async () => {
+  // 关键回归:整词子串匹配在中文上会大面积漏召回 ——
+  // 「记忆插件怎么召回」跟「记忆插件的自动召回功能」一个字都不连着。
+  const { store } = makeStore()
+  await store.write({ text: '记忆插件的自动召回功能,按本轮话题检索相关条目。', category: 'project', into: 'organized' })
+
+  // 整词子串:0 命中(原句里没有这个连续片段)
+  const exact = store.search({ text: '记忆插件怎么召回' })
+  // 兜底层应当捞出来
+  assert.equal(exact.total, 1, '整词没命中时必须退到词法近似,不能回「没找到」')
+  assert.ok(exact.rows[0].text.includes('自动召回'))
+})
+
+test('search 整词命中优先于兜底(精度更高)', async () => {
+  const { store } = makeStore()
+  await store.write({ text: 'Easy-Converter 的测试命令是 node --test', category: 'project', into: 'organized' })
+  await store.write({ text: '另一个项目也有测试,但不是那个转换工具', category: 'project', into: 'organized' })
+
+  const got = store.search({ text: 'Easy-Converter' })
+  assert.equal(got.total, 1, '整词命中时只回整词命中的那条')
+  assert.ok(got.rows[0].text.includes('Easy-Converter'))
+})
+
+test('search 兜底层也不会对完全无关的查询乱给结果', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '主人胖胖的,爱吃大白饭。', category: 'user', into: 'organized' })
+  assert.equal(store.search({ text: '今天天气怎么样' }).total, 0)
+  assert.equal(store.search({ text: '帮我写个快排' }).total, 0)
+})
+
+test('search 兜底层结果保留 layer 标记', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '记忆插件的自动召回功能,按本轮话题检索。', category: 'project', into: 'organized' })
+  const got = store.search({ text: '记忆插件怎么召回' })
+  assert.equal(got.rows[0].layer, 'organized', '兜底结果也要标出是正式条目还是流水')
+})
+
 test('archiveEntry 把 organized 挪进 archive', async () => {
   const { store } = makeStore()
   const w = await store.write({ text: '要被归档的', into: 'organized' })
