@@ -24,6 +24,15 @@ import {
   normalizeText,
   scanSecrets,
 } from './pure.js'
+import { buildIndex, selectRecall } from './recall.js'
+
+/**
+ * `search` 兜底那层(词法近似)的最低分。
+ *
+ * 比自动召回的 0.25 低一档:这是模型明确知道自己要找什么才调的,
+ * 多给几条让它自己筛,比回一句「没找到」把可能有用的东西挡在外面要好。
+ */
+export const SEARCH_FALLBACK_MIN_SCORE = 0.15
 
 /** 写入被拒时的原因码。调用方据此拼给模型的提示语。 */
 export const REJECT = {
@@ -246,10 +255,18 @@ export class MemoryStore {
   }
 
   /**
-   * 检索。先 organized 再 raw,按关键词命中数排序。
+   * 检索。先 organized 再 raw。
    *
-   * 检索故意做得很朴素:子串匹配。向量检索对一个几百条的库是过度设计,
-   * 而且会引入「为什么这条搜不到」的不确定性。宁可结果多一点。
+   * 检索做两层,因为**中文没有词边界,整词子串匹配会大面积漏召回**:
+   *
+   * 1. **整词子串**(先试):查询里每个词都得原样出现在正文里。这层很准,
+   *    对「Easy-Converter」「node --test」这类专有名词和命令最有效。
+   * 2. **词法近似**(兜底):整词一个都没命中时,退到 `src/recall.js` 那套
+   *    bigram + IDF 打分。「记忆插件怎么召回」这种改写查不到原句,但和
+   *    「记忆插件的自动召回功能」共享足够多的 gram,能捞出来。
+   *
+   * 不直接全用近似打分是有意的:整词命中的精度明显更高,而 `memory_search`
+   * 是模型主动调的、明确知道自己要找什么,给它最准的结果比给最全的更有用。
    *
    * @param {object} query
    * @param {string} [query.text] 关键词,空格分隔多词全命中
@@ -277,27 +294,56 @@ export class MemoryStore {
       for (const row of this.listRaw()) pool.push({ row, layer: 'raw' })
     }
 
-    const matched = []
-    for (const item of pool) {
-      const row = item.row
-      if (category !== null && this.cat(row.category) !== category) continue
-      if (terms.length === 0) {
-        matched.push(item)
-        continue
+    const filtered = pool.filter((item) => category === null || this.cat(item.row.category) === category)
+
+    if (terms.length === 0) {
+      filtered.sort((a, b) => {
+        if (a.layer !== b.layer) return a.layer === 'organized' ? -1 : 1
+        return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
+      })
+      return {
+        rows: filtered.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
+        total: filtered.length,
+        scanned: pool.length,
       }
-      const hay = String(row.text || '').toLowerCase()
-      if (terms.every((t) => hay.includes(t))) matched.push(item)
     }
 
-    // organized 优先,其次新的在前 —— 整理过的更可信,也更有用。
-    matched.sort((a, b) => {
-      if (a.layer !== b.layer) return a.layer === 'organized' ? -1 : 1
-      return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
+    // 第一层:整词子串。全部词都要命中。
+    const exact = filtered.filter(({ row }) => {
+      const hay = String(row.text || '').toLowerCase()
+      return terms.every((t) => hay.includes(t))
     })
 
+    if (exact.length > 0) {
+      exact.sort((a, b) => {
+        if (a.layer !== b.layer) return a.layer === 'organized' ? -1 : 1
+        return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
+      })
+      return {
+        rows: exact.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
+        total: exact.length,
+        scanned: pool.length,
+      }
+    }
+
+    // 第二层:整词一个都没中,退到词法近似打分。
+    const text = terms.join(' ')
+    const index = buildIndex(filtered.map((item) => item.row))
+    const picked = selectRecall(text, filtered.map((item) => item.row), {
+      max: limit,
+      // 兜底这层的门槛比自动召回低:这是模型主动查,宁可多给几条让它自己挑,
+      // 也不能回一句「没找到」把可能有用的东西挡在外面。
+      minScore: SEARCH_FALLBACK_MIN_SCORE,
+      maxChars: Number.MAX_SAFE_INTEGER,
+      index,
+    })
+    /** @type {Map<string, string>} */
+    const layerOf = new Map()
+    for (const item of filtered) if (typeof item.row.id === 'string') layerOf.set(item.row.id, item.layer)
+
     return {
-      rows: matched.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
-      total: matched.length,
+      rows: picked.rows.map((row) => ({ ...row, layer: layerOf.get(row.id) || 'organized' })),
+      total: picked.rows.length,
       scanned: pool.length,
     }
   }
@@ -401,8 +447,12 @@ export class MemoryStore {
    * 更新一条 organized 条目(用户手改正文/分类走这条)。
    * 手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
    *
+   * `noInject` 是个例外:**单独切换它不算「手改正文」**,不该顺手把条目锁住。
+   * 「这条不注入」是个展示策略,不是对内容的确认;顺手加锁会让用户以为
+   * 自己动过内容,之后 AI 整理也再碰不了这条,那就过了。
+   *
    * @param {string} id 条目 id
-   * @param {{ text?: string, category?: string, locked?: boolean }} patch 改动
+   * @param {{ text?: string, category?: string, locked?: boolean, noInject?: boolean }} patch 改动
    * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object }>}
    */
   async updateEntry(id, patch = {}) {
@@ -423,7 +473,12 @@ export class MemoryStore {
     }
     if (patch.category !== undefined) next.category = this.cat(patch.category)
     if (patch.locked !== undefined) next.locked = patch.locked === true
+    // 内容真的变了才自动加锁。只改 noInject 时 locked 保持不变。
     else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
+    if (patch.noInject !== undefined) {
+      if (patch.noInject === true) next.noInject = true
+      else delete next.noInject
+    }
     next.updatedAt = this.now()
 
     await this.organized.put(key, next)
@@ -509,6 +564,16 @@ export class MemoryStore {
     const keep = Math.max(1, Math.min(20, Math.floor(Number(options.keepGenerations) || 5)))
     const now = this.now()
 
+    // 先把现有的 noInject 标记记下来,整理后按正文对回去。
+    // 为什么不挂在 locked 上:标「不注入」不是对内容的确认,不该让 AI 整理
+    // 从此碰不了这条。但标记本身是用户的决定,整理一次就丢也太糙了 ——
+    // 所以跟着正文走:能对上原条就保留,对不上(正文被改写)就自然失效。
+    const previous = this.listOrganized()
+    const flagByText = new Map()
+    for (const row of previous) {
+      if (row?.noInject === true && typeof row.text === 'string') flagByText.set(row.text.trim(), true)
+    }
+
     // 先校验全部条目,一条不合法就整体不写 —— 整理结果要么全对要么全不动。
     /** @type {Array<object>} */
     const prepared = []
@@ -521,18 +586,20 @@ export class MemoryStore {
       if (!secret.safe) {
         return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits, text: normalized.text.slice(0, 80) } }
       }
-      prepared.push({
+      const entry = {
         id: makeEntryId(now),
         text: normalized.text,
         category: this.cat(raw?.category),
         createdAt: now,
         updatedAt: now,
         origin: typeof options.origin === 'string' ? options.origin : 'organize',
-      })
+      }
+      // 正文一字不差 = 还是同一条,标记跟着走
+      if (flagByText.has(normalized.text)) entry.noInject = true
+      prepared.push(entry)
     }
 
     // 压快照:保留当前 organized 全量,供回滚
-    const previous = this.listOrganized()
     const global = this.domain.global
     const state = global.get()
     const generations = Array.isArray(state?.organizationGenerations) ? [...state.organizationGenerations] : []

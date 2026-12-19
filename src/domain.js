@@ -63,6 +63,17 @@ export function buildDomainSpec({ z }) {
     origin: z.string(),
     /** true = AI 整理不得覆盖或删除这条 */
     locked: z.boolean().optional(),
+    /**
+     * true = 不参与首轮注入。
+     *
+     * 只影响「会话开头自动带上」这一件事,不影响检索:memory_search 照样查得到,
+     * 自动召回要不要带上它由 `recallIgnoredEntries` 决定。用来把不太常用的
+     * 记忆从每轮都要付的上下文成本里摘出去。
+     *
+     * 存在条目自己身上(而不是配置里),因为这是「这一条」的属性;分类级的
+     * 开关才放配置 —— 那种是「这一整类」的策略。
+     */
+    noInject: z.boolean().optional(),
   })
 
   return defineDomain({

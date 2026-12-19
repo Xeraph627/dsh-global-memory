@@ -117,6 +117,43 @@ test('search 换行/大小写不敏感', async () => {
   assert.equal(store.search({ text: 'PATH' }).total, 1)
 })
 
+test('search 中文改写走词法兜底,不再 0 命中', async () => {
+  // 关键回归:整词子串匹配在中文上会大面积漏召回 ——
+  // 「记忆插件怎么召回」跟「记忆插件的自动召回功能」一个字都不连着。
+  const { store } = makeStore()
+  await store.write({ text: '记忆插件的自动召回功能,按本轮话题检索相关条目。', category: 'project', into: 'organized' })
+
+  // 整词子串:0 命中(原句里没有这个连续片段)
+  const exact = store.search({ text: '记忆插件怎么召回' })
+  // 兜底层应当捞出来
+  assert.equal(exact.total, 1, '整词没命中时必须退到词法近似,不能回「没找到」')
+  assert.ok(exact.rows[0].text.includes('自动召回'))
+})
+
+test('search 整词命中优先于兜底(精度更高)', async () => {
+  const { store } = makeStore()
+  await store.write({ text: 'Easy-Converter 的测试命令是 node --test', category: 'project', into: 'organized' })
+  await store.write({ text: '另一个项目也有测试,但不是那个转换工具', category: 'project', into: 'organized' })
+
+  const got = store.search({ text: 'Easy-Converter' })
+  assert.equal(got.total, 1, '整词命中时只回整词命中的那条')
+  assert.ok(got.rows[0].text.includes('Easy-Converter'))
+})
+
+test('search 兜底层也不会对完全无关的查询乱给结果', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '主人胖胖的,爱吃大白饭。', category: 'user', into: 'organized' })
+  assert.equal(store.search({ text: '今天天气怎么样' }).total, 0)
+  assert.equal(store.search({ text: '帮我写个快排' }).total, 0)
+})
+
+test('search 兜底层结果保留 layer 标记', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '记忆插件的自动召回功能,按本轮话题检索。', category: 'project', into: 'organized' })
+  const got = store.search({ text: '记忆插件怎么召回' })
+  assert.equal(got.rows[0].layer, 'organized', '兜底结果也要标出是正式条目还是流水')
+})
+
 test('archiveEntry 把 organized 挪进 archive', async () => {
   const { store } = makeStore()
   const w = await store.write({ text: '要被归档的', into: 'organized' })
@@ -483,6 +520,64 @@ test('updateEntry 能锁定和解除锁定', async () => {
   assert.equal(unlocked.ok, true)
   assert.equal(unlocked.entry.locked, false)
   assert.equal(store.listOrganized()[0].locked, false, '落盘之后也是解锁状态')
+})
+
+test('updateEntry 能开关 noInject,且不顺手锁住条目', async () => {
+  // 「这条不注入」是展示策略,不是对内容的确认。顺手加锁会让用户以为
+  // 自己动过内容,之后 AI 整理也再碰不了这条。
+  const { store } = makeStore()
+  const w = await store.write({ text: '一条不太常用的记忆', category: 'user', into: 'organized' })
+  assert.equal(w.entry.noInject, undefined, '默认不带 noInject')
+
+  const on = await store.updateEntry(w.id, { noInject: true })
+  assert.equal(on.ok, true)
+  assert.equal(on.entry.noInject, true)
+  assert.equal(on.entry.locked, undefined, '只改 noInject 不该自动加锁')
+
+  // 关掉要真的能关掉:传 false 而不是省略字段
+  const off = await store.updateEntry(w.id, { noInject: false })
+  assert.equal(off.ok, true)
+  assert.equal(off.entry.noInject, undefined, '关掉应当删掉字段而不是留 false')
+})
+
+test('updateEntry 改正文仍然自动加锁,不受 noInject 影响', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '原始正文', category: 'user', into: 'organized' })
+  const r = await store.updateEntry(w.id, { text: '改过的正文', noInject: true })
+  assert.equal(r.ok, true)
+  assert.equal(r.entry.text, '改过的正文')
+  assert.equal(r.entry.locked, true, '改正文仍然要自动锁定')
+  assert.equal(r.entry.noInject, true)
+})
+
+test('replaceOrganized 让 noInject 跟着正文走', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '原样保留的这条', category: 'user', into: 'organized' })
+  const target = store.listOrganized()[0]
+  await store.updateEntry(target.id, { noInject: true })
+
+  const r = await store.replaceOrganized([
+    { text: '原样保留的这条', category: 'user' },
+    { text: '全新的一条', category: 'user' },
+  ])
+  assert.equal(r.ok, true)
+  const rows = store.listOrganized()
+  const kept = rows.find((x) => x.text === '原样保留的这条')
+  const fresh = rows.find((x) => x.text === '全新的一条')
+  assert.equal(kept.noInject, true, '正文一字不差 = 还是同一条,标记要跟着走')
+  assert.equal(fresh.noInject, undefined, '新条目不该莫名带上标记')
+})
+
+test('replaceOrganized 正文被改写时不保留 noInject', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '原来的说法', category: 'user', into: 'organized' })
+  const target = store.listOrganized()[0]
+  await store.updateEntry(target.id, { noInject: true })
+
+  await store.replaceOrganized([{ text: '换了个说法的同一条', category: 'user' }])
+  const rows = store.listOrganized()
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].noInject, undefined, '正文改了就是另一句话,原来的展示策略不一定还适用')
 })
 
 test('解锁只改 locked,不会顺手把正文标成用户手改', async () => {

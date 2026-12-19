@@ -270,6 +270,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-warn{margin-top:2px;font-size:12px;line-height:1.6;color:var(--dsw-alias-label-error, #d9534f)}',
       '.gm-ok{margin-top:2px;font-size:12px;color:var(--dsw-alias-brand-primary)}',
       '.gm-locked{margin-top:4px;display:flex;flex-direction:column;gap:4px;padding:8px 10px;border:1px dashed var(--dsw-alias-border-l1);border-radius:8px}',
+      // 「整类不注入」的勾选块:窄屏时自动换行,别把设置页撑爆
+      '.gm-catpick{display:flex;flex-wrap:wrap;gap:6px 14px;justify-content:flex-end;max-width:60%}',
+      '.gm-catpickItem{display:flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;white-space:nowrap}',
       '.gm-codepath{font-family:ui-monospace,Consolas,monospace;font-size:11px;padding:2px 6px;border-radius:4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);align-self:flex-start}',
       // 开关行:文字在左,拨杆在右,和 DSH 本体的设置页一个排法
       '.gm-optrowSwitch{flex-direction:row;align-items:flex-start;justify-content:space-between;gap:16px}',
@@ -363,6 +366,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.unlock': '解锁',
         'panel.lockHint': '锁住之后 AI 整理不会改动这条',
         'panel.unlockHint': '解锁之后这条归 AI 整理管,下次整理可能改写甚至删掉它',
+        'panel.noInject': '不首轮注入',
+        'panel.allowInject': '恢复注入',
+        'panel.noInjectHint': '标上之后,新会话开头不会把这条放进系统提示,省上下文。memory_search 照样查得到',
+        'panel.allowInjectHint': '恢复之后,新会话开头会重新把这条带进系统提示',
+        'panel.noInjectBadge': '不注入',
         'panel.delete': '删除',
         'panel.confirmDelete': '彻底删除这条记忆?不可恢复。\n\n{text}',
         'panel.errDelete': '删除失败:{msg}',
@@ -479,6 +487,21 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.autoMemoryHint': '开着时模型可以主动调用记忆工具写入「待整理」。关着时只有你点「记住」才会写入。',
         'opt.hintEnabled': '中途写入时提醒模型',
         'opt.hintEnabledHint': '会话进行中新记忆产生时,下一步之前补一条只报条数的短提示。关掉则完全静默。',
+        'opt.autoRecall': '按话题自动补相关记忆',
+        'opt.autoRecallHint':
+          '每轮对话开始时,按你这轮说的话去记忆库里检索,把相关的正式条目补进上下文。首轮已经注入过的不会重复补。关着时模型得自己想到去查。',
+        'opt.recallMaxResults': '自动召回最多补几条',
+        'opt.recallMaxResultsHint': '2-3 条强相关的胜过 5 条勉强沾边的。',
+        'opt.recallMinScore': '自动召回的相似度阈值',
+        'opt.recallMinScoreHint': '0 到 1。低于它的条目不注入。默认 0.25 是按真实记忆库标定的,调低会多召回但可能夹带无关内容。',
+        'opt.recallMinPromptChars': '短于多少字不召回',
+        'opt.recallMinPromptCharsHint': '「继续」「好」这类消息检索出来没有意义,跳过能省一次检索。',
+        'opt.recallIgnoredEntries': '标了「不注入」的条目也允许召回',
+        'opt.recallIgnoredEntriesHint':
+          '开着时,那些不首轮注入的条目在话题命中时仍会被补进上下文。关掉则它们只能靠 memory_search 主动查。',
+        'opt.noInjectCategories': '整类不首轮注入',
+        'opt.noInjectCategoriesHint':
+          '勾上的分类不会在会话开头进系统提示,省上下文。只影响自动注入,这些条目照样能被检索到。',
         'opt.injectBudgetChars': '注入系统的记忆字数上限',
         'opt.injectBudgetCharsHint': '超出部分按分类整块裁掉。调大会多占上下文。',
         'opt.maxWritesPerTurn': '每回合最多写入条数',
@@ -550,6 +573,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'panel.unlock': 'Unlock',
         'panel.lockHint': 'Locked entries are never touched by AI organize',
         'panel.unlockHint': 'Once unlocked, AI organize may rewrite or drop this entry',
+        'panel.noInject': 'Skip first-turn',
+        'panel.allowInject': 'Include again',
+        'panel.noInjectHint':
+          'Marks this entry to stay out of the system prompt on new sessions, saving context. memory_search still finds it.',
+        'panel.allowInjectHint': 'Puts this entry back into the system prompt on new sessions',
+        'panel.noInjectBadge': 'Not injected',
         'panel.delete': 'Delete',
         'panel.confirmDelete': 'Permanently delete this memory? This cannot be undone.\n\n{text}',
         'panel.errDelete': 'Delete failed: {msg}',
@@ -665,6 +694,22 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.autoMemoryHint': 'When on, the model may call the memory tools on its own. When off, only your "Remember" click writes anything.',
         'opt.hintEnabled': 'Nudge the model after mid-session writes',
         'opt.hintEnabledHint': 'Adds a short count-only hint before the next step. Off means completely silent.',
+        'opt.autoRecall': 'Pull in related memories by topic',
+        'opt.autoRecallHint':
+          'Before each turn, searches the memory library with what you just said and injects the matching entries. Entries already in the first-turn injection are skipped. Off means the model has to think of searching on its own.',
+        'opt.recallMaxResults': 'Max entries per recall',
+        'opt.recallMaxResultsHint': 'Two or three strong matches beat five weak ones.',
+        'opt.recallMinScore': 'Recall similarity threshold',
+        'opt.recallMinScoreHint':
+          '0 to 1. Entries below it are not injected. The default 0.25 is calibrated against a real library; lower means more recall but more noise.',
+        'opt.recallMinPromptChars': 'Skip recall under this length',
+        'opt.recallMinPromptCharsHint': 'Short messages like "ok" or "go on" produce meaningless searches.',
+        'opt.recallIgnoredEntries': 'Let "not injected" entries be recalled',
+        'opt.recallIgnoredEntriesHint':
+          'When on, entries marked to skip first-turn injection can still be pulled in when the topic matches. When off, only memory_search can reach them.',
+        'opt.noInjectCategories': 'Categories skipped on first turn',
+        'opt.noInjectCategoriesHint':
+          'Checked categories stay out of the system prompt on new sessions, saving context. Only affects automatic injection; they remain searchable.',
         'opt.injectBudgetChars': 'Memory characters injected into the system prompt',
         'opt.injectBudgetCharsHint': 'Overflow is trimmed by whole category. Larger values cost more context.',
         'opt.maxWritesPerTurn': 'Max writes per turn',
@@ -809,6 +854,26 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       }
 
       /**
+       * 切换「不首轮注入」。
+       *
+       * 和锁定是两件事,别混:锁定 = AI 整理不许改动内容;这个 = 会话开头
+       * 不把这条塞进系统提示。标了之后 memory_search 照样查得到,自动召回
+       * 要不要带上它由设置里的开关决定。
+       */
+      const toggleNoInject = async () => {
+        setBusy(true)
+        setErr('')
+        try {
+          await api('/update', { id: row.id, noInject: row.noInject !== true })
+          onChanged?.()
+        } catch (error) {
+          setErr(t('panel.errSave', { msg: (error && error.message) || '' }))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      /**
        * 彻底删除。二次确认后才发请求,并且把正文摘要放进确认框 ——
        * 只说「确定删除?」的话,用户根本不知道自己删的是哪条。
        */
@@ -891,6 +956,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           timeText ? React.createElement('span', null, timeText) : null,
           React.createElement('span', null, originText),
           row.locked ? React.createElement('span', { className: 'gm-badge locked' }, t('panel.locked')) : null,
+          // 「不首轮注入」给个可见标记。没标记的话,用户在列表里看不出
+          // 哪些条目没进系统提示,只能逐条点开确认。
+          row.noInject ? React.createElement('span', { className: 'gm-badge' }, t('panel.noInjectBadge')) : null,
         ),
         editing
           ? React.createElement(
@@ -957,6 +1025,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                   onClick: toggleLock,
                 },
                 row.locked ? t('panel.unlock') : t('panel.lock'),
+              ),
+              // 「不首轮注入」。和锁定分开摆:一个管内容能不能被 AI 改,
+              // 一个管会话开头要不要把它塞进系统提示。
+              React.createElement(
+                'button',
+                {
+                  className: row.noInject ? 'gm-btn primary' : 'gm-btn',
+                  disabled: busy,
+                  title: row.noInject ? t('panel.allowInjectHint') : t('panel.noInjectHint'),
+                  onClick: toggleNoInject,
+                },
+                row.noInject ? t('panel.allowInject') : t('panel.noInject'),
               ),
             )
           : null,
@@ -1935,7 +2015,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       }
 
       /** 一行数字输入。失焦才提交,避免边打字边发请求。 */
-      const number = (key, label, hint, min, max) => {
+      const number = (key, label, hint, min, max, step) => {
         const tagged = nextOnly.includes(key)
         return React.createElement(
           'div',
@@ -1956,6 +2036,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             type: 'number',
             min,
             max,
+            // 阈值这类字段要小数:默认 step=1 时浏览器会把 0.25 判为非法。
+            step: step === undefined ? undefined : step,
             value: String(ed[key] === undefined ? '' : ed[key]),
             disabled: busy,
             onChange: (e) => {
@@ -2157,7 +2239,26 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
         toggle('autoMemory', t('opt.autoMemory'), t('opt.autoMemoryHint')),
         toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
+        toggle('autoRecall', t('opt.autoRecall'), t('opt.autoRecallHint')),
+        // 召回的三个旋钮只在开关打开时才有意义,关着时藏起来省得干扰视线。
+        ed.autoRecall === true
+          ? number('recallMaxResults', t('opt.recallMaxResults'), t('opt.recallMaxResultsHint'), 1, 10)
+          : null,
+        ed.autoRecall === true
+          ? number('recallMinScore', t('opt.recallMinScore'), t('opt.recallMinScoreHint'), 0, 1, 0.05)
+          : null,
+        ed.autoRecall === true
+          ? number('recallMinPromptChars', t('opt.recallMinPromptChars'), t('opt.recallMinPromptCharsHint'), 0, 200)
+          : null,
         number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
+        React.createElement(NoInjectCategoriesEditor, {
+          t,
+          rows: state.categories || normalizeCategories(null),
+          selected: ed.noInjectCategories || [],
+          busy,
+          onSave: (next) => writePatch({ noInjectCategories: next }),
+        }),
+        toggle('recallIgnoredEntries', t('opt.recallIgnoredEntries'), t('opt.recallIgnoredEntriesHint')),
         number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
         React.createElement(CategoriesEditor, {
           t,
@@ -2202,6 +2303,53 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * @param {{ t: Function, rows: Array<{name: string, label: string}>, onSave: Function, busy: boolean }} props
      * @returns {object} 编辑器
      */
+    /**
+     * 「整类不首轮注入」的多选块。
+     *
+     * 每个分类一个复选框,勾上 = 这一整类不进系统提示。点一下立刻保存 ——
+     * 就一个布尔值,再配个保存按钮反而多一步。
+     *
+     * 默认全不勾(所有分类都注入)。存的是「例外」而不是「白名单」:
+     * 新加的分类默认注入,不会因为忘了配置而静默消失。
+     */
+    const NoInjectCategoriesEditor = ({ t, rows, selected, onSave, busy }) => {
+      const chosen = new Set(Array.isArray(selected) ? selected : [])
+      return React.createElement(
+        'div',
+        { className: 'gm-optrow gm-optrowTop' },
+        React.createElement(
+          'span',
+          { className: 'gm-opttext' },
+          React.createElement('span', { className: 'gm-optlabel' }, t('opt.noInjectCategories')),
+          React.createElement('span', { className: 'gm-hint' }, t('opt.noInjectCategoriesHint')),
+        ),
+        React.createElement(
+          'div',
+          { className: 'gm-catpick' },
+          rows.map((row) => {
+            const on = chosen.has(row.name)
+            return React.createElement(
+              'label',
+              { className: 'gm-catpickItem', key: row.name },
+              React.createElement('input', {
+                type: 'checkbox',
+                checked: on,
+                disabled: busy,
+                onChange: () => {
+                  const next = new Set(chosen)
+                  if (on) next.delete(row.name)
+                  else next.add(row.name)
+                  // 按分类表顺序输出,存进配置里的数组才稳定
+                  onSave(rows.map((r) => r.name).filter((n) => next.has(n)))
+                },
+              }),
+              categoryLabel(row, t),
+            )
+          }),
+        ),
+      )
+    }
+
     const CategoriesEditor = ({ t, rows, onSave, busy }) => {
       const [draft, setDraft] = React.useState(rows)
       const [err, setErr] = React.useState('')
