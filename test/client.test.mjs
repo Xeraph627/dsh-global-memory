@@ -184,6 +184,14 @@ function settingsReadResponse(overrides = {}) {
       organizedRawDisposition: 'archive',
       organizeModel: '',
       organizeProvider: '',
+      // 自动召回相关。默认值要和宿主 Config 保持一致,否则界面测出来的
+      // 开关状态跟真实运行对不上。
+      autoRecall: false,
+      recallMaxResults: 3,
+      recallMinScore: 0.25,
+      recallMinPromptChars: 4,
+      recallIgnoredEntries: true,
+      noInjectCategories: [],
       ...overrides,
     },
     locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
@@ -2033,8 +2041,12 @@ test('导出:选全部范围并带上归档时,请求参数跟着变', async () 
   await new Promise((r) => setTimeout(r, 10))
 
   tree = React.render(section.Component({ close() {} }))
-  const cb = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
-  assert.ok(cb, '要有「连归档一起」勾选框')
+  // 按标签文本定位,不要按「第一个 checkbox」找 —— 设置页上还有别的复选框
+  // (比如「整类不首轮注入」的分类勾选),按位置取会拿错。
+  const archiveLabel = find(tree, (n) => n.type === 'label' && textOf(n).includes('连归档一起'))[0]
+  assert.ok(archiveLabel, '要有「连归档一起」勾选框')
+  const cb = find([archiveLabel], (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+  assert.ok(cb, '那个 label 里要有一个 checkbox')
   await cb.props.onChange({ target: { checked: true } })
   await new Promise((r) => setTimeout(r, 10))
 
@@ -2276,4 +2288,155 @@ test('中英两套文案的 key 一一对应', async () => {
   assert.deepEqual(missingInEn, [], '英文缺的 key:' + missingInEn.join(', '))
   assert.deepEqual(missingInZh, [], '中文缺的 key:' + missingInZh.join(', '))
   assert.equal(zh.length, en.length, '两边 key 数要一致')
+})
+
+// ---------- 首轮注入的选择性 ----------
+
+test('选项:分类不注入的勾选块默认全不勾', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const text = textOf(tree)
+  assert.ok(text.includes('整类不首轮注入'), '要有分类排除的设置项')
+  const boxes = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')
+  assert.ok(boxes.length >= 6, `内置六个分类都要有勾选框,实际 ${boxes.length}`)
+  assert.ok(
+    boxes.every((b) => b.props.checked === false),
+    '默认全不勾 —— 存的是例外而不是白名单',
+  )
+})
+
+test('选项:勾上分类会提交到 noInjectCategories', async () => {
+  const bodies = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, editable: {}, revision: 1 })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  let tree = React.render(section.Component({ close() {} }))
+
+  const boxes = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')
+  await boxes[0].props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(bodies.length, 1, '点一下就该提交')
+  assert.ok(Array.isArray(bodies[0].patch.noInjectCategories), '要按数组存')
+  assert.equal(bodies[0].patch.noInjectCategories.length, 1)
+})
+
+test('选项:已排除的分类读出来是勾上的', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse({ noInjectCategories: ['meme'] })
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+  const tree = React.render(section.Component({ close() {} }))
+
+  const boxes = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox')
+  const checked = boxes.filter((b) => b.props.checked === true)
+  assert.equal(checked.length, 1, '只有配置里那一个该是勾上的')
+})
+
+test('条目卡:「不首轮注入」按钮能切换,并带上正确参数', async () => {
+  const bodies = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'm1', text: '一条记忆', category: 'user', origin: 'user', createdAt: 1 }],
+          stats: {},
+          generations: [],
+        })
+      }
+      if (url.includes('/update')) {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true })
+      }
+      return settingsReadResponse()
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 30))
+  // 默认是紧凑视图,分类收起 —— 先展开才看得到条目卡
+  let tree = React.render(section.Component({ close() {} }))
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  assert.ok(head, '紧凑视图要有可点的分类头')
+  head.props.onClick()
+  tree = React.render(section.Component({ close() {} }))
+
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '不首轮注入')[0]
+  assert.ok(btn, '条目卡上要有这个按钮')
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(bodies.length, 1)
+  assert.equal(bodies[0].noInject, true, '没标记时点一下是标上')
+})
+
+test('条目卡:已标记的条目显示徽标和「恢复注入」', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'm1', text: '一条记忆', category: 'user', origin: 'user', createdAt: 1, noInject: true }],
+          stats: {},
+          generations: [],
+        })
+      }
+      return settingsReadResponse()
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 30))
+  let tree = React.render(section.Component({ close() {} }))
+  const head = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-grouphead'))[0]
+  assert.ok(head, '紧凑视图要有可点的分类头')
+  head.props.onClick()
+  tree = React.render(section.Component({ close() {} }))
+
+  const text = textOf(tree)
+  assert.ok(text.includes('不注入'), '要有可见徽标,不然列表里看不出哪些没进系统提示')
+  assert.ok(
+    find(tree, (n) => n.type === 'button' && textOf(n).trim() === '恢复注入').length > 0,
+    '已标记的按钮文案要变成恢复',
+  )
 })

@@ -299,29 +299,55 @@ export function bucketByCategory(rows) {
  * 截断策略:先按分类整块裁,裁到装不下就停,并在末尾明说省略了多少条——
  * 不要静默丢弃,模型需要知道记忆不完整。
  *
- * @param {Array<{ category?: string, text?: string }>} rows 条目
- * @param {{ budgetChars?: number, labels?: Record<string, string> }} [options]
- * @returns {{ text: string, included: number, omitted: number, truncated: boolean }}
+ * 两类条目会被跳过,原因不同,提示语也不同:
+ * - `row.noInject === true`:用户明确标了「不首轮注入」,是主动选择。
+ * - `options.excludedCategories` 里有这个分类:整类不注入,也是主动选择。
+ * 两者都不计入「省略」——省略指的是**想注入但预算不够**,把用户主动关掉的
+ * 算进去会让那句「还有 N 条没放进来」变成误导。
+ *
+ * @param {Array<{ id?: string, category?: string, text?: string, noInject?: boolean }>} rows 条目
+ * @param {{ budgetChars?: number, labels?: Record<string, string>, excludedCategories?: Iterable<string> }} [options]
+ * @returns {{ text: string, included: number, omitted: number, truncated: boolean, skipped: number, includedIds: string[] }}
  */
 export function renderMemoryBlock(rows, options = {}) {
   const budget = Math.max(200, Number(options.budgetChars) || 4000)
   const labels = options.labels || CATEGORY_LABELS
-  const valid = rows.filter((r) => r && typeof r.text === 'string' && r.text.trim() !== '')
-  if (valid.length === 0) return { text: '', included: 0, omitted: 0, truncated: false }
+  // 分类级排除。用 Set 而不是数组,因为每次渲染都要查很多次。
+  const excluded = options.excludedCategories instanceof Set
+    ? options.excludedCategories
+    : new Set(options.excludedCategories || [])
+  const valid = (Array.isArray(rows) ? rows : []).filter(
+    (r) => r && typeof r.text === 'string' && r.text.trim() !== '',
+  )
+  const empty = { text: '', included: 0, omitted: 0, truncated: false, skipped: 0, includedIds: [] }
+  if (valid.length === 0) return empty
 
   const buckets = bucketByCategory(valid)
   /** @type {string[]} */
   const parts = []
+  /** @type {string[]} */
+  const includedIds = []
   let used = 0
   let included = 0
+  let skipped = 0
   let budgetExhausted = false
 
   for (const [cat, list] of buckets) {
     if (budgetExhausted) break
+    // 整类不注入:直接跳过这个桶,连分类标题都不出
+    if (excluded.has(cat)) {
+      skipped += list.length
+      continue
+    }
     const head = `【${labels[cat] || cat}】`
     /** @type {string[]} */
     const lines = []
     for (const row of list) {
+      // 条目级标记:这条不参与首轮注入
+      if (row.noInject === true) {
+        skipped++
+        continue
+      }
       const line = `- ${row.text.trim()}`
       // +1 是换行
       if (used + head.length + line.length + 1 > budget) {
@@ -331,6 +357,7 @@ export function renderMemoryBlock(rows, options = {}) {
       lines.push(line)
       used += line.length + 1
       included++
+      if (typeof row.id === 'string') includedIds.push(row.id)
     }
     if (lines.length > 0) {
       parts.push(head + '\n' + lines.join('\n'))
@@ -338,13 +365,15 @@ export function renderMemoryBlock(rows, options = {}) {
     }
   }
 
-  const omitted = valid.length - included
+  // 「省略」只算想注入却没装下的,不含用户主动关掉的
+  const wanted = valid.length - skipped
+  const omitted = wanted - included
   let text = parts.join('\n\n')
   if (omitted > 0) {
     const note = `\n\n（还有 ${omitted} 条记忆没放进来:需要时用 memory_search 查）`
     text += note
   }
-  return { text, included, omitted, truncated: omitted > 0 }
+  return { text, included, omitted, truncated: omitted > 0, skipped, includedIds }
 }
 
 /**

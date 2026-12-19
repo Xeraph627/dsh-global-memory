@@ -447,8 +447,12 @@ export class MemoryStore {
    * 更新一条 organized 条目(用户手改正文/分类走这条)。
    * 手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
    *
+   * `noInject` 是个例外:**单独切换它不算「手改正文」**,不该顺手把条目锁住。
+   * 「这条不注入」是个展示策略,不是对内容的确认;顺手加锁会让用户以为
+   * 自己动过内容,之后 AI 整理也再碰不了这条,那就过了。
+   *
    * @param {string} id 条目 id
-   * @param {{ text?: string, category?: string, locked?: boolean }} patch 改动
+   * @param {{ text?: string, category?: string, locked?: boolean, noInject?: boolean }} patch 改动
    * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object }>}
    */
   async updateEntry(id, patch = {}) {
@@ -469,7 +473,12 @@ export class MemoryStore {
     }
     if (patch.category !== undefined) next.category = this.cat(patch.category)
     if (patch.locked !== undefined) next.locked = patch.locked === true
+    // 内容真的变了才自动加锁。只改 noInject 时 locked 保持不变。
     else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
+    if (patch.noInject !== undefined) {
+      if (patch.noInject === true) next.noInject = true
+      else delete next.noInject
+    }
     next.updatedAt = this.now()
 
     await this.organized.put(key, next)
@@ -555,6 +564,16 @@ export class MemoryStore {
     const keep = Math.max(1, Math.min(20, Math.floor(Number(options.keepGenerations) || 5)))
     const now = this.now()
 
+    // 先把现有的 noInject 标记记下来,整理后按正文对回去。
+    // 为什么不挂在 locked 上:标「不注入」不是对内容的确认,不该让 AI 整理
+    // 从此碰不了这条。但标记本身是用户的决定,整理一次就丢也太糙了 ——
+    // 所以跟着正文走:能对上原条就保留,对不上(正文被改写)就自然失效。
+    const previous = this.listOrganized()
+    const flagByText = new Map()
+    for (const row of previous) {
+      if (row?.noInject === true && typeof row.text === 'string') flagByText.set(row.text.trim(), true)
+    }
+
     // 先校验全部条目,一条不合法就整体不写 —— 整理结果要么全对要么全不动。
     /** @type {Array<object>} */
     const prepared = []
@@ -567,18 +586,20 @@ export class MemoryStore {
       if (!secret.safe) {
         return { ok: false, reason: REJECT.SECRET, detail: { hits: secret.hits, text: normalized.text.slice(0, 80) } }
       }
-      prepared.push({
+      const entry = {
         id: makeEntryId(now),
         text: normalized.text,
         category: this.cat(raw?.category),
         createdAt: now,
         updatedAt: now,
         origin: typeof options.origin === 'string' ? options.origin : 'organize',
-      })
+      }
+      // 正文一字不差 = 还是同一条,标记跟着走
+      if (flagByText.has(normalized.text)) entry.noInject = true
+      prepared.push(entry)
     }
 
     // 压快照:保留当前 organized 全量,供回滚
-    const previous = this.listOrganized()
     const global = this.domain.global
     const state = global.get()
     const generations = Array.isArray(state?.organizationGenerations) ? [...state.organizationGenerations] : []

@@ -218,6 +218,23 @@ export const Config = z.object({
     .description(
       '消息短于这个字数就不做召回。「继续」「好」「嗯」这类消息检索出来没有意义,白白花时间。',
     ),
+  noInjectCategories: z
+    .array(z.string())
+    .default([])
+    .volatile()
+    .description(
+      '整类不参与首轮注入的分类名。默认空 = 所有分类都注入。' +
+        '只影响会话开头自动带上的内容,这些条目照样能被 memory_search 查到。',
+    ),
+  recallIgnoredEntries: z
+    .boolean()
+    .default(true)
+    .volatile()
+    .description(
+      '标了「不首轮注入」的条目,自动召回时允不允许带上。' +
+        '默认允许 —— 不注入只是为了省首轮上下文,按话题命中时才出现;' +
+        '关掉则这些条目只能靠 memory_search 主动查。',
+    ),
 })
 
 /**
@@ -302,6 +319,22 @@ export function readConfig(config) {
       0,
       Math.min(200, Math.floor(Number(get('recallMinPromptChars')) || RECALL_DEFAULT_MIN_QUERY_CHARS)),
     ),
+    // 整类不注入的分类。归一化成 Set,渲染时按分类名查。
+    // 这里**不按当前分类表过滤**:用户可能先把分类排除、之后才把它加回
+    // 分类表;提前滤掉会让配置和界面对不上,而且改了分类表还要重存一次。
+    noInjectCategories: (() => {
+      const raw = get('noInjectCategories')
+      // 配置里存的是数组,但测试或调用方可能直接给 Set —— 两种都认。
+      const list = raw instanceof Set ? [...raw] : Array.isArray(raw) ? raw : []
+      const out = new Set()
+      for (const item of list) {
+        const name = sanitizeCategoryName(item)
+        if (name !== null) out.add(name)
+      }
+      return out
+    })(),
+    // 标了不首轮注入的条目,自动召回要不要带上
+    recallIgnoredEntries: get('recallIgnoredEntries') !== false,
   }
 }
 
@@ -925,6 +958,9 @@ export function apply(ctx, config) {
           // 锁定/解锁。注意要显式判断「传了这个字段」而不是看真假值 ——
           // 解锁就是传 locked:false,按真假值判断会让解锁永远生效不了。
           if (typeof body?.locked === 'boolean') patch.locked = body.locked
+          // 条目级的「不首轮注入」开关。同样要显式判断传没传,
+          // 因为关掉就是传 noInject:false。
+          if (typeof body?.noInject === 'boolean') patch.noInject = body.noInject
           if (Object.keys(patch).length === 0) return { status: 400, body: { ok: false, error: 'empty-patch' } }
           const r = await s.updateEntry(id, patch)
           return { status: r.ok ? 200 : 404, body: r }
@@ -1086,6 +1122,21 @@ export function apply(ctx, config) {
       },
       recallMinPromptChars: (v) =>
         Math.max(0, Math.min(200, Math.floor(Number(v) || 0) || RECALL_DEFAULT_MIN_QUERY_CHARS)),
+      // 整类不注入的分类名。归一化之后再存,别把脏名字写进配置。
+      // 空数组表示「所有分类都注入」,存成 [] 让配置里保持干净。
+      noInjectCategories: (v) => {
+        const list = v instanceof Set ? [...v] : Array.isArray(v) ? v : []
+        const out = []
+        const seen = new Set()
+        for (const item of list) {
+          const name = sanitizeCategoryName(item)
+          if (name === null || seen.has(name)) continue
+          seen.add(name)
+          out.push(name)
+        }
+        return out
+      },
+      recallIgnoredEntries: (v) => v !== false,
     }
 
     /**
@@ -1124,6 +1175,9 @@ export function apply(ctx, config) {
       recallMaxResults: cfg.recallMaxResults,
       recallMinScore: cfg.recallMinScore,
       recallMinPromptChars: cfg.recallMinPromptChars,
+      recallIgnoredEntries: cfg.recallIgnoredEntries,
+      // Set 转数组给 JSON 用
+      noInjectCategories: [...cfg.noInjectCategories],
     })
 
     ctx.effect(
@@ -1429,48 +1483,17 @@ export function apply(ctx, config) {
       frozenInjectedIds.set(key, new Set())
       return ''
     }
-    const rendered = renderMemoryBlock(rows, { budgetChars: cfg.injectBudgetChars, labels: CATEGORY_LABELS })
-    // renderMemoryBlock 只回文本和条数,不回「具体是哪几条」。所以按同一套
-    // 分桶顺序自己再走一遍,把装进去的 id 收下来 —— 顺序必须和它一致,
-    // 否则排除集合会和实际注入内容对不上。
-    frozenInjectedIds.set(key, includedIds(rows, cfg.injectBudgetChars))
+    const rendered = renderMemoryBlock(rows, {
+      budgetChars: cfg.injectBudgetChars,
+      labels: CATEGORY_LABELS,
+      excludedCategories: cfg.noInjectCategories,
+    })
+    // 已注入集合直接由渲染结果给出。**不要在这里另写一套裁剪逻辑**:
+    // 之前那么干过,渲染那边一加跳过条件(条目标记、分类排除)就会和这里
+    // 错位,召回跟着漏补或重复补。
+    frozenInjectedIds.set(key, new Set(rendered.includedIds))
     frozenInject.set(key, rendered.text)
     return rendered.text
-  }
-
-  /**
-   * 复算首轮注入会装下哪些条目。
-   *
-   * 逻辑必须和 `renderMemoryBlock` 里那段裁剪完全一致(按分类分桶、
-   * 逐条累加、装不下就停),否则「已注入集合」和实际注入内容会错位,
-   * 召回就会漏补或者重复补。
-   *
-   * @param {Array<object>} rows 正式条目
-   * @param {number} budget 字符预算
-   * @returns {Set<string>} 装进去的条目 id
-   */
-  function includedIds(rows, budget) {
-    const limit = Math.max(200, Number(budget) || 4000)
-    const buckets = bucketByCategory(rows)
-    /** @type {Set<string>} */
-    const ids = new Set()
-    let used = 0
-    let exhausted = false
-    for (const [cat, list] of buckets) {
-      if (exhausted) break
-      const head = `【${CATEGORY_LABELS[cat] || cat}】`
-      for (const row of list) {
-        const line = `- ${String(row.text || '').trim()}`
-        if (used + head.length + line.length + 1 > limit) {
-          exhausted = true
-          break
-        }
-        used += line.length + 1
-        if (typeof row.id === 'string') ids.add(row.id)
-      }
-      if (ids.size > 0) used += head.length + 1
-    }
-    return ids
   }
 
   /**
@@ -1612,7 +1635,18 @@ export function apply(ctx, config) {
         const query = userTextOf(messages)
         if (query.length < cfg.recallMinPromptChars) return decision
 
-        const pool = store.listOrganized().filter((row) => !already.has(row.id))
+        // 候选池:排掉首轮已注入的,再按 recallIgnoredEntries 决定要不要
+        // 排掉「标了不首轮注入」的条目。
+        //
+        // 注意这两个排除是**不同**的:
+        // - 首轮已注入 → 一定排掉,再补一遍就是重复喂。
+        // - 标了不注入 → 由配置决定。默认允许召回,因为不注入只是为了省
+        //   首轮上下文,不是「永远别给模型看」。
+        const allowIgnored = cfg.recallIgnoredEntries
+        const pool = store
+          .listOrganized()
+          .filter((row) => !already.has(row.id))
+          .filter((row) => allowIgnored || row.noInject !== true)
         if (pool.length === 0) return decision
 
         const picked = selectRecall(query, pool, {

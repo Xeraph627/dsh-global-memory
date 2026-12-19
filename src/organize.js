@@ -394,13 +394,19 @@ export function diffOrganize(draft, current, categories) {
  * 所以**无论模型有没有保留它们**,都按原文补回草稿。这是权威性边界:
  * 整理可以改写机器记的东西,不能改写用户亲手确认过的东西。
  *
+ * 另外把 `noInject` 标记按正文对回去:模型产出的条目正文若和某条现有条目
+ * 一字不差,说明还是同一条,「不首轮注入」的选择该跟着走。正文被改写了就
+ * 不认 —— 那已经是另一句话,原来的展示策略不一定还适用。
+ *
  * @param {Array<{text:string,category?:string}>} draft
- * @param {Array<{text:string,category?:string,locked?:boolean}>} current
+ * @param {Array<{text:string,category?:string,locked?:boolean,noInject?:boolean}>} current
  * @param {Array<{ name: string, label: string }>} [categories] 当前分类表
- * @returns {{ entries: Array<{text:string,category:string}>, restored: number }}
+ * @returns {{ entries: Array<{text:string,category:string,noInject?:boolean}>, restored: number }}
  */
 export function reapplyLocked(draft, current, categories) {
-  const list = Array.isArray(draft) ? draft.map((e) => ({ text: e.text, category: normalizeCategory(e.category, categories) })) : []
+  const list = Array.isArray(draft)
+    ? draft.map((e) => ({ text: e.text, category: normalizeCategory(e.category, categories) }))
+    : []
   const has = new Set(list.map((e) => e.text.trim()))
   let restored = 0
   for (const entry of Array.isArray(current) ? current : []) {
@@ -411,21 +417,44 @@ export function reapplyLocked(draft, current, categories) {
     has.add(text)
     restored += 1
   }
+
+  // noInject 跟着正文走。放在补回锁定条目之后做,这样补回来的那条也能拿到
+  // 自己的标记。
+  /** @type {Map<string, boolean>} */
+  const flagByText = new Map()
+  for (const entry of Array.isArray(current) ? current : []) {
+    if (entry?.noInject !== true) continue
+    const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+    if (text !== '') flagByText.set(text, true)
+  }
+  for (const item of list) {
+    if (flagByText.has(item.text.trim())) item.noInject = true
+  }
+
   return { entries: list, restored }
 }
 
 /**
  * 草稿条目排序:按分类分组,组内保持原顺序。让设置页读起来顺。
- * @param {Array<{text:string,category?:string}>} entries
+ *
+ * `noInject` 会原样带过去 —— 排序不该顺手改变条目的语义,丢了标记会让
+ * 用户标好的「不注入」在一次整理后无声失效。
+ *
+ * @param {Array<{text:string,category?:string,noInject?:boolean}>} entries
  * @param {Array<{ name: string, label: string }>} [categories] 当前分类表
- * @returns {Array<{text:string,category:string}>}
+ * @returns {Array<{text:string,category:string,noInject?:boolean}>}
  */
 export function sortByCategory(entries, categories) {
   const names = Array.isArray(categories) && categories.length > 0 ? categories.map((c) => c.name) : CATEGORIES
   const order = new Map(names.map((c, i) => [c, i]))
   return (Array.isArray(entries) ? entries : [])
-    .map((e, i) => ({ text: String(e?.text ?? '').trim(), category: normalizeCategory(e?.category, categories), i }))
+    .map((e, i) => ({
+      text: String(e?.text ?? '').trim(),
+      category: normalizeCategory(e?.category, categories),
+      noInject: e?.noInject === true ? true : undefined,
+      i,
+    }))
     .filter((e) => e.text !== '')
     .sort((a, b) => (order.get(a.category) ?? 99) - (order.get(b.category) ?? 99) || a.i - b.i)
-    .map(({ text, category }) => ({ text, category }))
+    .map(({ text, category, noInject }) => (noInject ? { text, category, noInject } : { text, category }))
 }

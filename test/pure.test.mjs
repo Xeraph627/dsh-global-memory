@@ -183,6 +183,89 @@ test('renderMemoryBlock 按分类分组并支持预算截断', () => {
   }
 })
 
+test('renderMemoryBlock 跳过标了 noInject 的条目', () => {
+  const rows = [
+    { id: 'a', category: 'user', text: '要注入的一条' },
+    { id: 'b', category: 'user', text: '不注入的一条', noInject: true },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000 })
+  assert.equal(r.included, 1)
+  assert.ok(r.text.includes('要注入的一条'))
+  assert.ok(!r.text.includes('不注入的一条'), '标了 noInject 的不该出现在注入正文里')
+  assert.deepEqual(r.includedIds, ['a'])
+})
+
+test('renderMemoryBlock 跳过的条目不计入 omitted', () => {
+  // 关键语义:omitted 表示「想注入但预算不够」,不是「用户主动关掉的」。
+  // 混在一起会让「还有 N 条没放进来」变成误导 —— 用户会去找那 N 条。
+  const rows = [
+    { id: 'a', category: 'user', text: '注入的' },
+    { id: 'b', category: 'user', text: '主动关掉的', noInject: true },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000 })
+  assert.equal(r.omitted, 0, '主动关掉的不算省略')
+  assert.equal(r.skipped, 1)
+  assert.equal(r.truncated, false)
+  assert.ok(!r.text.includes('memory_search'), '没有省略就不该出现那句提示')
+})
+
+test('renderMemoryBlock 整类排除:连分类标题都不出现', () => {
+  const rows = [
+    { id: 'a', category: 'user', text: '用户的事' },
+    { id: 'b', category: 'meme', text: '一个梗' },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000, excludedCategories: ['meme'] })
+  assert.ok(r.text.includes('用户的事'))
+  assert.ok(!r.text.includes('一个梗'))
+  assert.ok(!r.text.includes('【梗与名场面】'), '整类排除时标题也不该留个空壳')
+  assert.equal(r.skipped, 1)
+  assert.equal(r.omitted, 0)
+})
+
+test('renderMemoryBlock 排除分类接受 Set', () => {
+  const rows = [{ id: 'a', category: 'meme', text: '一个梗' }]
+  const r = renderMemoryBlock(rows, { excludedCategories: new Set(['meme']) })
+  assert.equal(r.text, '')
+  assert.equal(r.included, 0)
+})
+
+test('renderMemoryBlock 排除和预算叠加时计数正确', () => {
+  const rows = [
+    { id: 'a', category: 'user', text: '一条' },
+    { id: 'b', category: 'user', text: '二条', noInject: true },
+    { id: 'c', category: 'meme', text: '三条' },
+    { id: 'd', category: 'rule', text: '四条' },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000, excludedCategories: ['meme'] })
+  assert.equal(r.included, 2, '只注入 a 和 d')
+  assert.equal(r.skipped, 2, 'b(条目标记)+ c(整类排除)')
+  assert.equal(r.omitted, 0)
+  assert.deepEqual(r.includedIds.sort(), ['a', 'd'])
+})
+
+test('renderMemoryBlock includedIds 与实际注入正文一致', () => {
+  // 自动召回靠这个集合排除「已经注入过的」。它一旦和正文对不上,
+  // 就会重复补或者漏补。
+  const rows = [
+    { id: 'a', category: 'user', text: '甲' },
+    { id: 'b', category: 'user', text: '乙', noInject: true },
+    { id: 'c', category: 'project', text: '丙' },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000 })
+  assert.deepEqual(r.includedIds, ['a', 'c'])
+  for (const id of r.includedIds) {
+    const row = rows.find((x) => x.id === id)
+    assert.ok(r.text.includes(row.text), `${id} 的正文必须在注入文本里`)
+  }
+})
+
+test('renderMemoryBlock 没有 id 的条目不影响计数', () => {
+  const rows = [{ category: 'user', text: '没 id 的' }]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000 })
+  assert.equal(r.included, 1)
+  assert.deepEqual(r.includedIds, [])
+})
+
 test('renderHint 只报条数与分类', () => {
   assert.equal(renderHint([]), '')
   const hint = renderHint([

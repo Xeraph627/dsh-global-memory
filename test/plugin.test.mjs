@@ -632,3 +632,123 @@ test('recallMaxResults 越界会被夹回 1..10', () => {
   assert.equal(plugin.readConfig(plugin.Config({ recallMaxResults: 0 })).recallMaxResults, 3, '0 视为没填,用默认')
   assert.equal(plugin.readConfig(plugin.Config({ recallMaxResults: 999 })).recallMaxResults, 10)
 })
+
+// ---------- 首轮注入的选择性(条目标记 + 分类排除) ----------
+
+/** 跑一次 assemble,返回注入正文。 */
+async function assembleText(h, session = 'inject-session') {
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const out = await asm(assembly, { agent: { session: { id: session } } }, async () => assembly)
+  return out.sections.length > 0 ? out.sections[0].text : ''
+}
+
+test('标了 noInject 的条目不进首轮注入', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '这条要注入', 'user', { id: 'a' })
+  seedOrganized(h, '这条不注入', 'user', { id: 'b', noInject: true })
+
+  const text = await assembleText(h)
+  assert.ok(text.includes('这条要注入'))
+  assert.ok(!text.includes('这条不注入'), '标了 noInject 的不该出现在系统提示里')
+})
+
+test('分类级排除:整类不进首轮注入', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000, noInjectCategories: ['meme'] })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '一个梗', 'meme', { id: 'm1' })
+  seedOrganized(h, '用户的事', 'user', { id: 'u1' })
+
+  const text = await assembleText(h)
+  assert.ok(text.includes('用户的事'))
+  assert.ok(!text.includes('一个梗'))
+})
+
+test('noInjectCategories 传数组或 Set 都能生效', async () => {
+  // 配置里存的是数组,readConfig 归一成 Set。两种输入都该认。
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000, noInjectCategories: new Set(['meme']) })
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '一个梗', 'meme', { id: 'm1' })
+  const text = await assembleText(h)
+  assert.ok(!text.includes('一个梗'))
+})
+
+test('被主动关掉的条目不计入「还有 N 条没放进来」', async () => {
+  // 那句提示是给「预算不够」用的。把用户主动关掉的算进去会误导 ——
+  // 用户会去找那 N 条,结果发现是自己关的。
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '注入的一条', 'user', { id: 'a' })
+  seedOrganized(h, '关掉的一条', 'user', { id: 'b', noInject: true })
+
+  const text = await assembleText(h)
+  assert.ok(!text.includes('没放进来'), '没有预算截断就不该出现省略提示')
+})
+
+test('条目标记优先于分类:分类没排除但条目自己关了', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000 })
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '同类里被单独关掉的', 'user', { id: 'a', noInject: true })
+  seedOrganized(h, '同类里正常的', 'user', { id: 'b' })
+  const text = await assembleText(h)
+  assert.ok(text.includes('同类里正常的'))
+  assert.ok(!text.includes('同类里被单独关掉的'))
+})
+
+// ---------- 自动召回与 noInject 的关系 ----------
+
+test('recallIgnoredEntries 默认 true:标了不注入的条目照样能召回', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 20000 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', {
+    id: 'target',
+    noInject: true,
+  })
+  await assembleText(h, 'recall-session')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1, '不注入只是为了省首轮上下文,按话题命中时该出现')
+  assert.ok(injected[0].content[0].text.includes('meme_update'))
+})
+
+test('recallIgnoredEntries 关闭:标了不注入的条目不能被召回', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 20000, recallIgnoredEntries: false })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和文件。', 'rule', {
+    id: 'target',
+    noInject: true,
+  })
+  await assembleText(h, 'recall-session')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 0, '关掉之后这些条目只能靠 memory_search 主动查')
+})
+
+test('recallIgnoredEntries 关闭不影响正常条目召回', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120, recallIgnoredEntries: false })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+  await assembleText(h, 'recall-session')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1, '没标 noInject 的条目照常召回')
+})

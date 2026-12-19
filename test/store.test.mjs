@@ -522,6 +522,64 @@ test('updateEntry 能锁定和解除锁定', async () => {
   assert.equal(store.listOrganized()[0].locked, false, '落盘之后也是解锁状态')
 })
 
+test('updateEntry 能开关 noInject,且不顺手锁住条目', async () => {
+  // 「这条不注入」是展示策略,不是对内容的确认。顺手加锁会让用户以为
+  // 自己动过内容,之后 AI 整理也再碰不了这条。
+  const { store } = makeStore()
+  const w = await store.write({ text: '一条不太常用的记忆', category: 'user', into: 'organized' })
+  assert.equal(w.entry.noInject, undefined, '默认不带 noInject')
+
+  const on = await store.updateEntry(w.id, { noInject: true })
+  assert.equal(on.ok, true)
+  assert.equal(on.entry.noInject, true)
+  assert.equal(on.entry.locked, undefined, '只改 noInject 不该自动加锁')
+
+  // 关掉要真的能关掉:传 false 而不是省略字段
+  const off = await store.updateEntry(w.id, { noInject: false })
+  assert.equal(off.ok, true)
+  assert.equal(off.entry.noInject, undefined, '关掉应当删掉字段而不是留 false')
+})
+
+test('updateEntry 改正文仍然自动加锁,不受 noInject 影响', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '原始正文', category: 'user', into: 'organized' })
+  const r = await store.updateEntry(w.id, { text: '改过的正文', noInject: true })
+  assert.equal(r.ok, true)
+  assert.equal(r.entry.text, '改过的正文')
+  assert.equal(r.entry.locked, true, '改正文仍然要自动锁定')
+  assert.equal(r.entry.noInject, true)
+})
+
+test('replaceOrganized 让 noInject 跟着正文走', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '原样保留的这条', category: 'user', into: 'organized' })
+  const target = store.listOrganized()[0]
+  await store.updateEntry(target.id, { noInject: true })
+
+  const r = await store.replaceOrganized([
+    { text: '原样保留的这条', category: 'user' },
+    { text: '全新的一条', category: 'user' },
+  ])
+  assert.equal(r.ok, true)
+  const rows = store.listOrganized()
+  const kept = rows.find((x) => x.text === '原样保留的这条')
+  const fresh = rows.find((x) => x.text === '全新的一条')
+  assert.equal(kept.noInject, true, '正文一字不差 = 还是同一条,标记要跟着走')
+  assert.equal(fresh.noInject, undefined, '新条目不该莫名带上标记')
+})
+
+test('replaceOrganized 正文被改写时不保留 noInject', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '原来的说法', category: 'user', into: 'organized' })
+  const target = store.listOrganized()[0]
+  await store.updateEntry(target.id, { noInject: true })
+
+  await store.replaceOrganized([{ text: '换了个说法的同一条', category: 'user' }])
+  const rows = store.listOrganized()
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].noInject, undefined, '正文改了就是另一句话,原来的展示策略不一定还适用')
+})
+
 test('解锁只改 locked,不会顺手把正文标成用户手改', async () => {
   // updateEntry 的语义:改正文/分类会自动加锁(用户手改过)。但单纯
   // 解锁不该触发那条规则,否则解锁永远解不掉。

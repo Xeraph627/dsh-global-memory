@@ -281,3 +281,48 @@ test('diffOrganize 不把两条无关的短记忆误判成改写', () => {
   assert.equal(d.added, 1)
   assert.equal(d.removed, 1)
 })
+
+test('reapplyLocked 让 noInject 跟着正文走', () => {
+  // 模型产出的正文和现有条目一字不差 = 还是同一条,「不首轮注入」的选择
+  // 该跟着走。丢了标记会让用户标好的东西在一次整理后无声失效。
+  const current = [
+    { text: '不太常用的那条', category: 'fact', noInject: true },
+    { text: '普通的一条', category: 'fact' },
+  ]
+  const r = reapplyLocked(
+    [
+      { text: '不太常用的那条', category: 'fact' },
+      { text: '普通的一条', category: 'fact' },
+    ],
+    current,
+  )
+  const flagged = r.entries.find((e) => e.text === '不太常用的那条')
+  const plain = r.entries.find((e) => e.text === '普通的一条')
+  assert.equal(flagged.noInject, true, '正文没变,标记要保留')
+  assert.equal(plain.noInject, undefined, '没标的不能莫名带上')
+})
+
+test('reapplyLocked 正文被改写时不保留 noInject', () => {
+  const current = [{ text: '原来的说法', category: 'fact', noInject: true }]
+  const r = reapplyLocked([{ text: '换了个说法的同一条', category: 'fact' }], current)
+  assert.equal(r.entries.length, 1)
+  assert.equal(r.entries[0].noInject, undefined, '正文改了就是另一句话,原策略不一定还适用')
+})
+
+test('reapplyLocked 补回来的锁定条目也带上 noInject', () => {
+  const current = [{ text: '锁定且不注入的', category: 'rule', locked: true, noInject: true }]
+  const r = reapplyLocked([{ text: '模型写的新条目', category: 'rule' }], current)
+  assert.equal(r.restored, 1)
+  const restored = r.entries.find((e) => e.text === '锁定且不注入的')
+  assert.equal(restored.noInject, true, '补回来的那条要拿到自己的标记')
+})
+
+test('sortByCategory 保留 noInject,排序不该改变语义', () => {
+  const sorted = sortByCategory([
+    { text: '乙', category: 'rule', noInject: true },
+    { text: '甲', category: 'user' },
+  ])
+  assert.deepEqual(sorted.map((e) => e.text), ['甲', '乙'])
+  assert.equal(sorted[1].noInject, true)
+  assert.equal(sorted[0].noInject, undefined)
+})
