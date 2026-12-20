@@ -2440,3 +2440,121 @@ test('条目卡:已标记的条目显示徽标和「恢复注入」', async () =
     '已标记的按钮文案要变成恢复',
   )
 })
+
+test('待整理页的卡片没有「锁定」和「不首轮注入」', async () => {
+  // 这两个开关在待整理区都没有语义:整理只读 raw 不改写它(锁不住什么),
+  // raw 也永远不注入(「不首轮注入」是恒真的废话)。摆出来只会误导。
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'r1', text: '一条待整理的', category: 'fact', origin: 'agent', createdAt: 1 }],
+          stats: {},
+          generations: [],
+        })
+      }
+      return settingsReadResponse()
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 30))
+
+  // 切到待整理页并展开,让卡片真正渲染出来
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let tree = React.render(section.Component({ close() {} }))
+    const rawTab = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-tab') && textOf(n).trim() === '待整理')[0]
+    await rawTab.props.onClick()
+    const fullBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '展开')[0]
+    if (fullBtn) await fullBtn.props.onClick()
+    React.render(section.Component({ close() {} }))
+    React.flushEffects()
+    await new Promise((r) => setTimeout(r, 40))
+    tree = React.render(section.Component({ close() {} }))
+    if (find(tree, (n) => n.type === 'button' && textOf(n).trim() === '编辑').length > 0) break
+  }
+
+  const tree = React.render(section.Component({ close() {} }))
+  assert.ok(
+    find(tree, (n) => n.type === 'button' && textOf(n).trim() === '编辑').length > 0,
+    '待整理页的卡片要有「编辑」——它才是那个真该留下的动作',
+  )
+  assert.equal(
+    find(tree, (n) => n.type === 'button' && textOf(n).trim() === '锁定').length,
+    0,
+    '待整理区不该有锁定按钮',
+  )
+  assert.equal(
+    find(tree, (n) => n.type === 'button' && textOf(n).trim() === '不首轮注入').length,
+    0,
+    '待整理区不该有「不首轮注入」——raw 本来就不注入',
+  )
+})
+
+test('待整理页:编辑并保存会真发 /update', async () => {
+  // 回归用例。以前后端只认 organized,保存时 404,界面上写「保存失败: HTTP 404」。
+  const updates = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/update')) {
+        updates.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, layer: 'raw', entry: { id: 'r1', text: '改过的流水' } })
+      }
+      if (url.includes('/list')) {
+        return jsonResponse(200, {
+          ok: true,
+          rows: [{ id: 'r1', text: '一条待整理的', category: 'fact', origin: 'agent', createdAt: 1 }],
+          stats: {},
+          generations: [],
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 30))
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let tree = React.render(section.Component({ close() {} }))
+    const rawTab = find(tree, (n) => n.type === 'button' && n.props.className && n.props.className.includes('gm-tab') && textOf(n).trim() === '待整理')[0]
+    await rawTab.props.onClick()
+    const fullBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '展开')[0]
+    if (fullBtn) await fullBtn.props.onClick()
+    React.render(section.Component({ close() {} }))
+    React.flushEffects()
+    await new Promise((r) => setTimeout(r, 40))
+    tree = React.render(section.Component({ close() {} }))
+    if (find(tree, (n) => n.type === 'button' && textOf(n).trim() === '编辑').length > 0) break
+  }
+
+  let tree = React.render(section.Component({ close() {} }))
+  const editBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '编辑')[0]
+  assert.ok(editBtn, '要有编辑按钮')
+  await editBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea')[0]
+  assert.ok(area, '进入编辑态要有输入框')
+  area.props.onChange({ target: { value: '改过的流水' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  const saveBtn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '保存')[0]
+  assert.ok(saveBtn, '要有保存按钮')
+  await saveBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  assert.equal(updates.length, 1, '点保存要真发一次 /update')
+  assert.equal(updates[0].id, 'r1')
+  assert.equal(updates[0].text, '改过的流水')
+})

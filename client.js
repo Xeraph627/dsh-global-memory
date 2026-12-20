@@ -1016,28 +1016,40 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               ),
               // 锁定/解锁。锁住的条目 AI 整理不会改动它,所以这个开关的
               // 意义是「这条我认了,别动」,不是收藏。
-              React.createElement(
-                'button',
-                {
-                  className: 'gm-btn',
-                  disabled: busy,
-                  title: row.locked ? t('panel.unlockHint') : t('panel.lockHint'),
-                  onClick: toggleLock,
-                },
-                row.locked ? t('panel.unlock') : t('panel.lock'),
-              ),
+              //
+              // 待整理区不给这个按钮:那里的条目还不是记忆,只是待加工的素材,
+              // 整理本来就只读它、不改写它 —— 锁在这里没有对应的语义,
+              // 摆出来只会让人以为锁了就能保住一条流水。想要「保住」就直接
+              // 移入正式条目,那才是这一步该做的动作。
+              row.__pending === true
+                ? null
+                : React.createElement(
+                    'button',
+                    {
+                      className: 'gm-btn',
+                      disabled: busy,
+                      title: row.locked ? t('panel.unlockHint') : t('panel.lockHint'),
+                      onClick: toggleLock,
+                    },
+                    row.locked ? t('panel.unlock') : t('panel.lock'),
+                  ),
               // 「不首轮注入」。和锁定分开摆:一个管内容能不能被 AI 改,
               // 一个管会话开头要不要把它塞进系统提示。
-              React.createElement(
-                'button',
-                {
-                  className: row.noInject ? 'gm-btn primary' : 'gm-btn',
-                  disabled: busy,
-                  title: row.noInject ? t('panel.allowInjectHint') : t('panel.noInjectHint'),
-                  onClick: toggleNoInject,
-                },
-                row.noInject ? t('panel.allowInject') : t('panel.noInject'),
-              ),
+              //
+              // 待整理区同样不给:raw 本来就**永远不注入**,这个开关在那儿
+              // 是恒真的废话,点了也不会改变任何东西。
+              row.__pending === true
+                ? null
+                : React.createElement(
+                    'button',
+                    {
+                      className: row.noInject ? 'gm-btn primary' : 'gm-btn',
+                      disabled: busy,
+                      title: row.noInject ? t('panel.allowInjectHint') : t('panel.noInjectHint'),
+                      onClick: toggleNoInject,
+                    },
+                    row.noInject ? t('panel.allowInject') : t('panel.noInject'),
+                  ),
             )
           : null,
         // 「移入正式条目」只在待整理区出现。它是手动整理的唯一通路 ——

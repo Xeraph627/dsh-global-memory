@@ -963,7 +963,18 @@ export function apply(ctx, config) {
           if (typeof body?.noInject === 'boolean') patch.noInject = body.noInject
           if (Object.keys(patch).length === 0) return { status: 400, body: { ok: false, error: 'empty-patch' } }
           const r = await s.updateEntry(id, patch)
-          return { status: r.ok ? 200 : 404, body: r }
+          if (r.ok) return { body: r }
+          // 失败时给一句人能读的话。客户端拼提示语读的是 message/error,
+          // 只回 reason 的话它拿不到可读信息,界面上就只剩「HTTP 404」——
+          // 用户看不出是「找不到」还是「这条正文不合规」。
+          const message =
+            r.reason === 'not-found'
+              ? '找不到这条记忆,可能已经被删掉了。'
+              : r.reason === 'missing-id'
+                ? '没带条目 id。'
+                : explainReject(r.reason, r.detail)
+          const status = r.reason === 'not-found' || r.reason === 'missing-id' ? 404 : 409
+          return { status, body: { ...r, error: r.reason, message } }
         }),
       `${name}: route/update`,
     )

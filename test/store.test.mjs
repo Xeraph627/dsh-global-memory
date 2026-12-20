@@ -589,6 +589,65 @@ test('解锁只改 locked,不会顺手把正文标成用户手改', async () => 
   assert.equal(store.listOrganized()[0].locked, false)
 })
 
+test('updateEntry 也能改 raw 待整理流水(回归:以前只认 organized,界面报 404)', async () => {
+  // 设置页「待整理」页签的卡片上也有「编辑」和「不首轮注入」。
+  // 以前 updateEntry 只查 organized,而流水的 id 在 raw 里 → not-found →
+  // 路由 404 → 界面「保存失败: HTTP 404」。这条守着那个坑。
+  const { store } = makeStore()
+  const w = await store.write({ text: '流水原文', category: 'user' })
+  assert.equal(w.ok, true)
+  assert.equal(store.raw.size, 1)
+
+  const u = await store.updateEntry(w.id, { text: '流水改过的文字', category: 'fact' })
+  assert.equal(u.ok, true)
+  assert.equal(u.layer, 'raw', '要报出改的是哪一层')
+  assert.equal(u.entry.text, '流水改过的文字')
+  assert.equal(u.entry.category, 'fact')
+
+  // 真的落进 raw 表,而不是往 organized 里塞了一条新的
+  assert.equal(store.raw.size, 1)
+  assert.equal(store.raw.get(w.id).text, '流水改过的文字')
+  assert.equal(store.organized.size, 0, '不能顺手在正式层造一条')
+})
+
+test('raw 层没有锁,也没有「不首轮注入」:两个标记都清掉', async () => {
+  // 整理只读 raw 当素材、不改写它,所以「别让整理动这条」在待整理区
+  // 没有对应语义;raw 也永远不注入,「不首轮注入」在那儿是恒真的废话。
+  // 两个标记摆在那儿都只会让人误以为有用,所以一律不留。
+  const { store } = makeStore()
+  const w = await store.write({ text: '流水原文', category: 'user' })
+
+  const edited = await store.updateEntry(w.id, { text: '改过的流水' })
+  assert.equal(edited.ok, true)
+  assert.equal(edited.entry.locked, undefined, '待整理区改正文不该自动加锁')
+
+  const locked = await store.updateEntry(w.id, { locked: true })
+  assert.equal(locked.ok, true)
+  assert.equal(locked.entry.locked, undefined, '传 locked 也不该在 raw 上留标记')
+
+  const flagged = await store.updateEntry(w.id, { noInject: true })
+  assert.equal(flagged.ok, true)
+  assert.equal(flagged.entry.noInject, undefined, 'raw 本来就不注入,这个标记没有意义')
+
+  assert.equal(store.raw.get(w.id).locked, undefined)
+  assert.equal(store.raw.get(w.id).noInject, undefined)
+})
+
+test('updateEntry 在 raw 上照样过正文闸(空/超长/密钥)', async () => {
+  const { store } = makeStore()
+  const w = await store.write({ text: '流水原文', category: 'user' })
+  assert.equal((await store.updateEntry(w.id, { text: '   ' })).reason, REJECT.EMPTY)
+  assert.equal((await store.updateEntry(w.id, { text: 'sk-abcdefghijklmnopqrstuvwx' })).reason, REJECT.SECRET)
+  assert.equal(store.raw.get(w.id).text, '流水原文', '被拒时原文一个字都不该动')
+})
+
+test('updateEntry 在两张表都找不到时才是 not-found', async () => {
+  const { store } = makeStore()
+  const r = await store.updateEntry('根本不存在', { text: 'x' })
+  assert.equal(r.ok, false)
+  assert.equal(r.reason, 'not-found')
+})
+
 test('deleteEntry 能删掉 organized 条目', async () => {
   const { store } = makeStore()
   const w = await store.write({ text: '要删掉的', category: 'user', into: 'organized' })

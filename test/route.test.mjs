@@ -1126,3 +1126,80 @@ test('/promote 重复时 409', async () => {
   })
   assert.equal(out.status, 409)
 })
+
+// ---------- 待整理条目的编辑(回归:以前一律 404) ----------
+
+test('/update 能改待整理流水,不再报 404', async () => {
+  // 回归用例。设置页「待整理」页签的卡片上有「编辑」,但 updateEntry 只查
+  // organized,流水的 id 在 raw 里 → not-found → 404 → 界面「保存失败: HTTP 404」。
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水原文', category: 'fact' }] },
+  })
+  const raw = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  const id = raw.rows[0].id
+
+  const out = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id, text: '流水改过的文字', category: 'user' },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.layer, 'raw')
+  assert.equal(body.entry.text, '流水改过的文字')
+  assert.equal(body.entry.category, 'user')
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  assert.equal(after.rows[0].text, '流水改过的文字', '改完要落进 raw')
+  const organized = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.equal(organized.rows.length, 0, '不能顺手在正式层造一条')
+})
+
+test('/update 改 raw 时不带 locked/noInject,回的是真实落盘状态', async () => {
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水一条', category: 'fact' }] },
+  })
+  const raw = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  const id = raw.rows[0].id
+
+  const out = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id, locked: true, noInject: true },
+  })
+  assert.equal(out.status, 200)
+  const entry = JSON.parse(out.text).entry
+  assert.equal(entry.locked, undefined, '待整理区没有锁')
+  assert.equal(entry.noInject, undefined, '待整理区本来就不注入')
+})
+
+test('/update 失败时给出可读的 message,不只是 reason', async () => {
+  // 客户端拼提示语读 message/error。只回 reason 的话界面就只剩「HTTP 404」。
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: '根本没有这条', text: 'x' },
+  })
+  assert.equal(out.status, 404)
+  const body = JSON.parse(out.text)
+  assert.equal(body.error, 'not-found')
+  assert.ok(body.message && body.message.length > 0, '要有给人看的话')
+})
+
+test('/update 正文不合法时是 409,不是 404', async () => {
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '流水一条', category: 'fact' }] },
+  })
+  const raw = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text)
+  const out = await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: raw.rows[0].id, text: '   ' },
+  })
+  assert.equal(out.status, 409)
+  assert.equal(JSON.parse(out.text).error, 'empty')
+})

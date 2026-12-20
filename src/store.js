@@ -444,22 +444,36 @@ export class MemoryStore {
   }
 
   /**
-   * 更新一条 organized 条目(用户手改正文/分类走这条)。
-   * 手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
+   * 更新一条条目(用户手改正文/分类走这条)。**两张表都认**:正式条目和待整理流水。
    *
-   * `noInject` 是个例外:**单独切换它不算「手改正文」**,不该顺手把条目锁住。
-   * 「这条不注入」是个展示策略,不是对内容的确认;顺手加锁会让用户以为
-   * 自己动过内容,之后 AI 整理也再碰不了这条,那就过了。
+   * 为什么必须连 raw 一起认:设置页「待整理」页签的卡片上也有「编辑」,
+   * 但只查 organized 的话,那条记录其实躺在 raw 里 → 查不到 → 路由报 404,
+   * 用户看到的就是「保存失败: HTTP 404」,而界面上明明什么都没错。
+   *
+   * 层与层的差别只有 `locked` 和 `noInject` 这两个「条目标记」:
+   * - organized:手改过的条目自动 `locked: true`,免得下次 AI 整理把它改回去。
+   * - raw:两个标记都不认。整理只读 raw 当素材、不负责改写它,「别让整理动这条」
+   *   在那儿不存在;raw 也**永远不注入**,「不首轮注入」在那儿是恒真的废话。
+   *   传进来就顺手擦掉,免得留下没人看、也没人认的脏标记。
+   *
+   * `noInject` 在 organized 上是个例外:**单独切换它不算「手改正文」**,
+   * 不该顺手把条目锁住。「这条不注入」是个展示策略,不是对内容的确认;
+   * 顺手加锁会让用户以为自己动过内容,之后 AI 整理也再碰不了这条,那就过了。
    *
    * @param {string} id 条目 id
    * @param {{ text?: string, category?: string, locked?: boolean, noInject?: boolean }} patch 改动
-   * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object }>}
+   * @returns {Promise<{ ok: boolean, reason?: string, detail?: any, entry?: object, layer?: string }>}
    */
   async updateEntry(id, patch = {}) {
     const key = String(id || '')
     if (key === '') return { ok: false, reason: 'missing-id' }
-    const current = this.organized.get(key)
-    if (current === undefined) return { ok: false, reason: 'not-found' }
+
+    // 先正式条目、再流水。两边都可能命中同一个 id 的概率是 0(id 带时间戳+随机段),
+    // 所以不需要处理「同时存在」。
+    const inOrganized = this.organized.get(key)
+    const layer = inOrganized !== undefined ? 'organized' : this.raw.get(key) !== undefined ? 'raw' : null
+    if (layer === null) return { ok: false, reason: 'not-found' }
+    const current = layer === 'organized' ? inOrganized : this.raw.get(key)
 
     const next = { ...current }
     if (patch.text !== undefined) {
@@ -472,17 +486,26 @@ export class MemoryStore {
       next.text = normalized.text
     }
     if (patch.category !== undefined) next.category = this.cat(patch.category)
-    if (patch.locked !== undefined) next.locked = patch.locked === true
-    // 内容真的变了才自动加锁。只改 noInject 时 locked 保持不变。
-    else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
-    if (patch.noInject !== undefined) {
-      if (patch.noInject === true) next.noInject = true
-      else delete next.noInject
+
+    if (layer === 'organized') {
+      if (patch.locked !== undefined) next.locked = patch.locked === true
+      // 内容真的变了才自动加锁。只改 noInject 时 locked 保持不变。
+      else if (patch.text !== undefined || patch.category !== undefined) next.locked = true
+
+      if (patch.noInject !== undefined) {
+        if (patch.noInject === true) next.noInject = true
+        else delete next.noInject
+      }
+    } else {
+      // 待整理区两个标记都不认,顺手擦掉历史遗留的
+      delete next.locked
+      delete next.noInject
     }
+
     next.updatedAt = this.now()
 
-    await this.organized.put(key, next)
-    return { ok: true, entry: next }
+    await this[layer].put(key, next)
+    return { ok: true, entry: next, layer }
   }
 
   /**
