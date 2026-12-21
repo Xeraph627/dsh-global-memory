@@ -25,6 +25,7 @@ import {
   scanSecrets,
 } from './pure.js'
 import { buildIndex, selectRecall } from './recall.js'
+import { organizeEntryKey } from './organize.js'
 
 /**
  * `search` 兜底那层(词法近似)的最低分。
@@ -653,14 +654,22 @@ export class MemoryStore {
    * 注意这只影响 raw,不碰 organized;回退(rollbackTo)只回滚 organized,
    * 所以归档/删除 raw 不会让回退失效 —— 但删掉的那些流水确实回不来。
    *
+   * **只处置这次真的送进模型的流水。** 预算不够时有一部分流水没被带进
+   * 提示词,模型没见过它们;把它们一起归档/删除等于无声丢掉从没被整理过
+   * 的东西。调用方传 `includedKeys` 时只动这些,其余原样留在 raw 等下次;
+   * 不传(旧调用方/测试)则照旧处置全部。
+   *
    * @param {'keep'|'archive'|'delete'} disposition 去向
+   * @param {{ includedKeys?: string[] }} [options] 本次送进模型的流水 key
    * @returns {Promise<{ ok: boolean, disposition: string, moved: number, kept: number }>}
    */
-  async disposeRawAfterOrganize(disposition) {
-    const rows = this.listRaw()
+  async disposeRawAfterOrganize(disposition, options = {}) {
+    const all = this.listRaw()
     const mode = disposition === 'archive' || disposition === 'delete' ? disposition : 'keep'
+    const allowed = Array.isArray(options?.includedKeys) ? new Set(options.includedKeys) : null
+    const rows = allowed === null ? all : all.filter((row) => allowed.has(organizeEntryKey(row)))
     if (mode === 'keep' || rows.length === 0) {
-      return { ok: true, disposition: mode, moved: 0, kept: rows.length }
+      return { ok: true, disposition: mode, moved: 0, kept: all.length }
     }
 
     const now = this.now()
@@ -670,11 +679,11 @@ export class MemoryStore {
         await this.archive.put(row.id, { ...row, updatedAt: now, archivedBy: 'organize' })
       }
     }
-    // delete 和 archive 都要把 raw 清空;moved 报的是「处理掉了几条」,
+    // delete 和 archive 都要把处置过的流水从 raw 拿掉;moved 报的是「处理掉了几条」,
     // 两种去向都算 —— 调用方要能知道这次动了几条。
     const keys = rows.map((row) => row.id)
     if (keys.length > 0) await this.raw.deleteMany(keys)
-    return { ok: true, disposition: mode, moved: rows.length, kept: 0 }
+    return { ok: true, disposition: mode, moved: rows.length, kept: this.raw.size }
   }
 
   /**

@@ -100,9 +100,32 @@ function renderLine(entry, showMeta, categories) {
  * @param {Array<{ name: string, label: string }>} [categories] 当前分类表
  * @returns {{ lines: string[], used: number, dropped: number }}
  */
+/**
+ * 条目的稳定标识,用来对「这一条到底送没送进模型」。
+ * 优先 id;没有 id(纯函数测试里手造的合成条目)退回正文。
+ *
+ * @param {{ id?: string, text?: string }} entry
+ * @returns {string}
+ */
+export function organizeEntryKey(entry) {
+  const id = typeof entry?.id === 'string' ? entry.id : ''
+  if (id !== '') return `id:${id}`
+  return `text:${typeof entry?.text === 'string' ? entry.text.trim() : ''}`
+}
+
+/**
+ * 把列表按预算装进提示词里,从**旧到新**丢弃、保留最新的。
+ *
+ * @param {Array<object>} entries
+ * @param {number} budget 剩余字符预算
+ * @param {boolean} showMeta
+ * @param {Array<{ name: string, label: string }>} [categories] 当前分类表
+ * @returns {{ lines: string[], used: number, dropped: number, includedKeys: string[] }}
+ */
 function takeWithinBudget(entries, budget, showMeta, categories) {
   const list = Array.isArray(entries) ? entries : []
   const lines = []
+  const includedKeys = []
   let used = 0
   let dropped = 0
   for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -113,9 +136,10 @@ function takeWithinBudget(entries, budget, showMeta, categories) {
       break
     }
     lines.unshift(line)
+    includedKeys.unshift(organizeEntryKey(list[i]))
     used += line.length + 1
   }
-  return { lines, used, dropped }
+  return { lines, used, dropped, includedKeys }
 }
 
 /**
@@ -127,7 +151,11 @@ function takeWithinBudget(entries, budget, showMeta, categories) {
  * @param {string} [input.instruction] 用户补充要求
  * @param {number} [input.budgetChars]
  * @param {Array<{ name: string, label: string }>} [input.categories] 当前分类表
- * @returns {{ text: string, includedRaw: number, droppedRaw: number }}
+ * @returns {{
+ *   text: string, includedRaw: number, droppedRaw: number,
+ *   includedRawKeys: string[], droppedOrganized: number, includedOrganizedKeys: string[],
+ *   totalOrganized: number, totalRaw: number
+ * }}
  */
 export function buildOrganizeInput(input) {
   const organized = Array.isArray(input?.organized) ? input.organized : []
@@ -135,19 +163,43 @@ export function buildOrganizeInput(input) {
   const budget = Math.max(1000, Number(input?.budgetChars) || ORGANIZE_INPUT_BUDGET)
   const categories = input?.categories
 
-  const existing = takeWithinBudget(organized, Math.floor(budget * 0.4), true, categories)
-  const flow = takeWithinBudget(raw, budget - existing.used, false, categories)
+  // 正式条目优先:先让 organized 吃满预算,剩下的才给 raw。
+  //
+  // 旧实现给 organized 硬切了 40%(budget * 0.4)的上限 —— 库稍大一点
+  // (几十条、七八千字)就有半数正式条目被挡在模型视野之外。模型手里
+  // 是一份残缺清单,却被要求「输出完整清单」,它照着看到的写,没看到的
+  // 那些就被当成「被删除」,一张草稿能静默干掉十几个条目。
+  //
+  // 现在只有 organized 自己就超预算时才截断;截断后没送进模型的条目
+  // 由调用方(reapplyUnseen)原样保留,模型没见过就没有发言权。
+  const existing = takeWithinBudget(organized, budget, true, categories)
+  const flow = takeWithinBudget(raw, Math.max(0, budget - existing.used), false, categories)
 
   const parts = []
   parts.push(existing.lines.length === 0 ? '【已有】\n(还没有整理过的记忆)' : `【已有】\n${existing.lines.join('\n')}`)
-  parts.push(flow.lines.length === 0 ? '【流水】\n(没有新的流水条目)' : `【流水】\n${flow.lines.join('\n')}`)
+  parts.push(
+    flow.lines.length === 0
+      ? flow.dropped > 0
+        ? '【流水】\n(预算用尽,本次没有流水条目能带上)'
+        : '【流水】\n(没有新的流水条目)'
+      : `【流水】\n${flow.lines.join('\n')}`,
+  )
   if (existing.dropped > 0) parts.push(`(已有记忆过多,省略了 ${existing.dropped} 条最旧的)`)
   if (flow.dropped > 0) parts.push(`(流水过多,省略了 ${flow.dropped} 条最旧的)`)
   const instruction = typeof input?.instruction === 'string' ? input.instruction.trim() : ''
   if (instruction !== '') parts.push(`【用户补充要求】\n${instruction}`)
   parts.push('现在输出整理后的完整 JSON 数组。')
 
-  return { text: parts.join('\n\n'), includedRaw: flow.lines.length, droppedRaw: flow.dropped }
+  return {
+    text: parts.join('\n\n'),
+    includedRaw: flow.lines.length,
+    droppedRaw: flow.dropped,
+    includedRawKeys: flow.includedKeys,
+    droppedOrganized: existing.dropped,
+    includedOrganizedKeys: existing.includedKeys,
+    totalOrganized: organized.length,
+    totalRaw: raw.length,
+  }
 }
 
 /**
@@ -431,6 +483,37 @@ export function reapplyLocked(draft, current, categories) {
     if (flagByText.has(item.text.trim())) item.noInject = true
   }
 
+  return { entries: list, restored }
+}
+
+/**
+ * 把「这次根本没送进模型」的条目并回草稿。
+ *
+ * 和 `reapplyLocked` 的区别:锁是用户的决定,这里是**模型没见过**。
+ * 预算不够时最旧的几条被挡在提示词外面,模型不知道它们存在;它照着
+ * 手里的残缺清单输出,这些条目就不在结果里 —— 那不是模型想删,是它
+ * 没发言权。所以保存前一律按原文补回,不允许被判为删除。
+ *
+ * 文案相同就不重复添加(同一条已经由草稿/锁定恢复覆盖过)。
+ *
+ * @param {Array<{text:string,category?:string}>} draft
+ * @param {Array<{text:string,category?:string}>} unseen 这次未送进模型的条目
+ * @param {Array<{ name: string, label: string }>} [categories]
+ * @returns {{ entries: Array<{text:string,category:string}>, restored: number }}
+ */
+export function reapplyUnseen(draft, unseen, categories) {
+  const list = Array.isArray(draft)
+    ? draft.map((e) => ({ text: e.text, category: normalizeCategory(e.category, categories) }))
+    : []
+  const has = new Set(list.map((e) => String(e.text || '').trim()))
+  let restored = 0
+  for (const entry of Array.isArray(unseen) ? unseen : []) {
+    const text = typeof entry?.text === 'string' ? entry.text.trim() : ''
+    if (text === '' || has.has(text)) continue
+    list.push({ text, category: normalizeCategory(entry?.category, categories) })
+    has.add(text)
+    restored += 1
+  }
   return { entries: list, restored }
 }
 

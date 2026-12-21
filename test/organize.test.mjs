@@ -7,7 +7,9 @@ import {
   parseOrganizeResult,
   extractJsonArray,
   diffOrganize,
+  organizeEntryKey,
   reapplyLocked,
+  reapplyUnseen,
   sortByCategory,
   ORGANIZE_MAX_ENTRIES,
 } from '../src/organize.js'
@@ -83,6 +85,88 @@ test('buildOrganizeInput 超预算时丢最旧的,保留最新的', () => {
   // 最后一条必须在,第一条不该在
   assert.match(r.text, /第49条/)
   assert.doesNotMatch(r.text, /第0条/)
+  assert.ok(r.includedRawKeys.length < 50, '要报出真正送进模型的 key')
+  assert.equal(r.droppedRaw, 50 - r.includedRaw, 'dropped 与 included 要对得上')
+})
+
+test('回归:正式条目优先吃预算,不再被 40% 硬上限挡在模型外面', () => {
+  // 真实场景:51 条正式记忆约 7800 字,默认预算 12000。旧实现只给 organized
+  // 4800 字(40%),22 条最旧的直接被砍,模型照着残缺清单输出就把它们「删」了。
+  const organized = Array.from({ length: 40 }, (_, i) => ({
+    id: `org-${i}`,
+    text: `第${i}条正式记忆`.padEnd(190, '鲸'),
+    category: 'fact',
+  }))
+  const raw = Array.from({ length: 10 }, (_, i) => ({ id: `raw-${i}`, text: `第${i}条流水`.padEnd(190, '鱼') }))
+
+  const r = buildOrganizeInput({ organized, raw, budgetChars: 12000 })
+
+  assert.equal(r.droppedOrganized, 0, '全部正式条目都该进得去')
+  assert.equal(r.includedOrganizedKeys.length, 40)
+  for (const e of organized) assert.ok(r.includedOrganizedKeys.includes(organizeEntryKey(e)), `缺了 ${e.id}`)
+  assert.equal(r.totalOrganized, 40)
+  // 剩下的预算要继续给流水,而不是闲置
+  assert.ok(r.includedRaw > 0, '正式条目吃饱后,剩余预算要给流水')
+  assert.equal(r.droppedRaw, 10 - r.includedRaw)
+})
+
+test('正式条目自己就超预算时才截断,并如实报出漏了多少', () => {
+  const organized = Array.from({ length: 40 }, (_, i) => ({
+    id: `org-${i}`,
+    text: `第${i}条正式记忆`.padEnd(190, '鲸'),
+    category: 'fact',
+  }))
+  const r = buildOrganizeInput({ organized, raw: [{ id: 'r1', text: '一条流水', category: 'fact' }], budgetChars: 3000 })
+  assert.ok(r.droppedOrganized > 0)
+  assert.ok(r.includedOrganizedKeys.length > 0)
+  assert.equal(r.droppedOrganized, 40 - r.includedOrganizedKeys.length)
+  assert.match(r.text, /省略了 \d+ 条最旧的/)
+  // 预算被正式条目吃光后,流水一条都带不上,且要明说
+  assert.equal(r.includedRaw, 0)
+  assert.equal(r.droppedRaw, 1)
+  assert.match(r.text, /预算用尽/)
+})
+
+test('没有 id 的合成条目用正文当 key', () => {
+  assert.equal(organizeEntryKey({ text: ' 甲乙丙 ' }), 'text:甲乙丙')
+  assert.equal(organizeEntryKey({ id: 'abc', text: '甲乙丙' }), 'id:abc')
+})
+
+test('reapplyUnseen 把没送进模型的条目原样补回草稿', () => {
+  // 模型只看到了甲,所以它的输出里没有「没送进模型的乙」。乙不能被当成删除。
+  const unseen = [
+    { id: 'o1', text: '没送进模型的乙', category: 'rule' },
+    { id: 'o2', text: '带自定义分类的丙', category: 'persona' },
+  ]
+  const r = reapplyUnseen([{ text: '模型整合后的甲', category: 'fact' }], unseen, [
+    { name: 'persona', label: '人设' },
+    { name: 'fact', label: '事实' },
+    { name: 'rule', label: '规则' },
+    { name: 'other', label: '其它' },
+  ])
+  assert.equal(r.restored, 2)
+  assert.equal(r.entries.length, 3)
+  assert.ok(r.entries.some((e) => e.text === '没送进模型的乙' && e.category === 'rule'))
+  assert.ok(r.entries.some((e) => e.text === '带自定义分类的丙' && e.category === 'persona'))
+})
+
+test('reapplyUnseen 不重复添加草稿里已有的同一条', () => {
+  const r = reapplyUnseen([{ text: '同一句', category: 'fact' }], [{ id: 'o1', text: '同一句', category: 'fact' }])
+  assert.equal(r.restored, 0)
+  assert.equal(r.entries.length, 1)
+})
+
+test('reapplyUnseen 之后 diff 不会把没送进模型的条目算成删除', () => {
+  const current = [
+    { id: 'o1', text: '看见的甲', category: 'fact' },
+    { id: 'o2', text: '没送进模型的乙', category: 'fact' },
+  ]
+  // 模型只输出它看见的甲
+  const kept = reapplyUnseen([{ text: '看见的甲', category: 'fact' }], [current[1]])
+  const d = diffOrganize(kept.entries, current)
+  assert.equal(d.removed, 0)
+  assert.equal(d.removedEntries.length, 0)
+  assert.equal(d.kept, 2)
 })
 
 test('diffOrganize 分得清新增/保留/移除', () => {

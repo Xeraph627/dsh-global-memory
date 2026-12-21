@@ -184,6 +184,7 @@ function settingsReadResponse(overrides = {}) {
       organizedRawDisposition: 'archive',
       organizeModel: '',
       organizeProvider: '',
+      organizeBudgetChars: 12000,
       // 自动召回相关。默认值要和宿主 Config 保持一致,否则界面测出来的
       // 开关状态跟真实运行对不上。
       autoRecall: false,
@@ -1248,6 +1249,105 @@ test('AI 整理:没有流水时给一句提示而不是报错', async () => {
   const text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('没有待整理的流水条目'), '要说人话:' + text)
   assert.ok(!text.includes('失败'), '这不是错误')
+})
+
+test('AI 整理:超预算时界面明示漏了多少条,保存时把送达 key 带回 apply', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '模型看得到的条目', category: 'fact' }],
+          meta: {
+            diff: { added: 0, removed: 0, kept: 1 },
+            restoredLocked: 0,
+            restoredUnseen: 22,
+            droppedOrganized: 22,
+            droppedRaw: 3,
+            budgetChars: 12000,
+            includedOrganizedKeys: ['id:o1', 'id:o2'],
+            includedRawKeys: ['id:r1'],
+          },
+        })
+      }
+      if (url.includes('/organize/apply')) {
+        posts.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, written: 1, generationId: 'gen-1', restoredUnseen: 22 })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {} })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const tree = React.render(section.Component({ close() {} }))
+  const text = textOf(tree)
+  assert.ok(text.includes('超出输入预算'), '截断要在界面上明示:' + text)
+  assert.ok(text.includes('22 条正式条目'), '要报出漏掉了多少正式条目')
+  assert.ok(text.includes('3 条流水'), '也要报出漏掉的流水')
+  assert.ok(text.includes('原样保留'), '要说清没送进的不会被删')
+  assert.ok(text.includes('调大整理输入预算'), '要告诉用户去哪解决')
+
+  await buttonByText(tree, '确认并保存').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].includedOrganizedKeys, ['id:o1', 'id:o2'], '要把已送达的正式条目 key 带回保存接口')
+  assert.deepEqual(posts[0].includedRawKeys, ['id:r1'], '流水同样')
+})
+
+test('选项:AI 整理输入预算可编辑,失焦提交', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        return jsonResponse(200, {
+          ok: true,
+          refreshed: true,
+          revision: 1,
+          editable: { organizeBudgetChars: body.patch.organizeBudgetChars },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const input = find(
+    tree,
+    (n) => n.type === 'input' && n.props.type === 'number' && String(n.props.value) === '12000',
+  )[0]
+  assert.ok(input, '选项里要有整理输入预算的数字框')
+  input.props.onChange({ target: { value: '30000' } })
+  await new Promise((r) => setTimeout(r, 0))
+
+  tree = React.render(section.Component({ close() {} }))
+  const input2 = find(
+    tree,
+    (n) => n.type === 'input' && n.props.type === 'number' && String(n.props.value) === '30000',
+  )[0]
+  assert.ok(input2, '输入后值要反映到框里')
+  input2.props.onBlur({ target: { value: '30000' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(writes.length, 1, '失焦要提交一次')
+  assert.equal(writes[0].patch.organizeBudgetChars, 30000)
 })
 
 // ---------- 回退界面 ----------

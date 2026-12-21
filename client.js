@@ -409,7 +409,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.removedHint': '这些条目不在上面的草稿里。想留下就点「保留」。',
         'org.keepRemoved': '保留',
         'org.locked': '另有 {n} 条锁定条目已自动保留',
-        'org.dropped': '因过长省略了 {n} 条旧流水',
+        'org.unseen': '另有 {n} 条没送进模型的条目已自动原样保留',
+        'org.truncated': '本次超出输入预算（{budget} 字）：有 {organized} 条正式条目、{raw} 条流水没送进模型。没送进的正式条目已原样保留、不会被删，没送进的流水会留在待整理区；想一次整理更多，可在「选项」里调大整理输入预算。',
         'org.drop': '删掉这条',
         'org.apply': '确认并保存',
         'org.applying': '保存中…',
@@ -525,6 +526,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.raw.deleteWarn': '删除不可恢复。归档能找回,除非你确定不要了,否则别选这个。',
         'opt.organizeModel': 'AI 整理用哪个模型',
         'opt.organizeModelHint': '留空 = 跟随你当前会话的默认模型。',
+        'opt.organizeBudgetChars': 'AI 整理输入预算（字）',
+        'opt.organizeBudgetCharsHint': '一次整理送进模型的记忆正文上限。正式条目优先全量带上,剩下的给待整理流水;超出预算、没送进模型的条目会原样保留,不会被删。',
         'opt.organizeProvider': 'Provider',
         'opt.organizeProviderHint': '一般只需填模型名。留空 = 跟随宿主默认。',
         'opt.modelFollow': '跟随当前默认',
@@ -616,7 +619,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.removedHint': 'These are not in the draft above. Keep them if you want them.',
         'org.keepRemoved': 'Keep',
         'org.locked': '{n} locked entries kept automatically',
-        'org.dropped': '{n} old pending entries skipped (too long)',
+        'org.unseen': '{n} entries not sent to the model were kept as-is',
+        'org.truncated': 'Over the input budget ({budget} chars): {organized} organized entries and {raw} pending entries were not sent to the model. Those entries were kept untouched — none were deleted; skipped pending entries stay in the pending tab. Raise the organize input budget in Options to fit more in one run.',
         'org.drop': 'Remove',
         'org.apply': 'Save draft',
         'org.applying': 'Saving…',
@@ -738,6 +742,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.modelManual': 'Type it by hand',
         'opt.organizeModel': 'Model used for AI organize',
         'opt.organizeModelHint': 'Empty = follow your current session default.',
+        'opt.organizeBudgetChars': 'AI organize input budget (chars)',
+        'opt.organizeBudgetCharsHint': 'Upper limit on memory text sent to the model in one organize run. Organized entries are included in full first, then pending entries get the rest; anything over budget is kept untouched and never deleted.',
         'opt.organizeProvider': 'Provider',
         'opt.organizeProviderHint': 'Usually only the model name is needed. Empty = host default.',
         'opt.lockedTitle': 'Configurable in the config file only',
@@ -1176,7 +1182,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         setBusy(true)
         setErr('')
         try {
-          const out = await api('/organize/apply', { entries })
+          // 把生成草稿时「哪些条目真的送进了模型」的 key 列表一起带回去:
+          // 没送进去的正式条目模型没见过,保存时服务端会按原文补回来,
+          // 没送进去的流水也不会被归档/删除。旧 meta 没这两个字段时就不带。
+          const payload = { entries }
+          if (meta && Array.isArray(meta.includedOrganizedKeys)) payload.includedOrganizedKeys = meta.includedOrganizedKeys
+          if (meta && Array.isArray(meta.includedRawKeys)) payload.includedRawKeys = meta.includedRawKeys
+          const out = await api('/organize/apply', payload)
           if (out && out.ok) {
             setPhase('done')
             setEntries([])
@@ -1237,9 +1249,24 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             )
           }
           if (meta.restoredLocked > 0) bits.push(t('org.locked', { n: meta.restoredLocked }))
-          if (meta.droppedRaw > 0) bits.push(t('org.dropped', { n: meta.droppedRaw }))
+          if (meta.restoredUnseen > 0) bits.push(t('org.unseen', { n: meta.restoredUnseen }))
           if (bits.length > 0) {
             children.push(React.createElement('div', { className: 'gm-hint', key: 'meta' }, bits.join(' · ')))
+          }
+          // 预算不够、有东西没送进模型时必须让用户看见。模型只能整理它看到的;
+          // 悄悄少给一截,用户就会以为这份草稿是「全量整理」的结果。
+          if ((meta.droppedOrganized || 0) > 0 || (meta.droppedRaw || 0) > 0) {
+            children.push(
+              React.createElement(
+                'div',
+                { className: 'gm-warn', key: 'truncated' },
+                t('org.truncated', {
+                  organized: meta.droppedOrganized || 0,
+                  raw: meta.droppedRaw || 0,
+                  budget: meta.budgetChars || '',
+                }),
+              ),
+            )
           }
         }
 
@@ -2281,6 +2308,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         toggle('allowNewCategories', t('opt.allowNewCategories'), t('opt.allowNewCategoriesHint')),
         dispositionBlock,
         modelPicker(),
+        number('organizeBudgetChars', t('opt.organizeBudgetChars'), t('opt.organizeBudgetCharsHint'), 1000, 200000),
 
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
         note ? React.createElement('div', { className: 'gm-ok' }, note) : null,

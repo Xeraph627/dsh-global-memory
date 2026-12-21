@@ -808,6 +808,162 @@ test('/organize/apply 失败时绝不处置 raw', async () => {
   assert.equal(after.rows.length, 1, '整理失败时 raw 必须原样保留')
 })
 
+// ---------- 整理不再静默丢条目:没送进模型的条目自动保留 ----------
+
+/** 造 n 条近 190 字的正式条目(每条含可识别的序号)。 */
+function bigOrganized(n, prefix = '正式条') {
+  return Array.from({ length: n }, (_, i) => ({
+    text: `${prefix}-${i}-` + '鲸'.repeat(184),
+    category: 'fact',
+  }))
+}
+
+/** 先把正式层替换成给定条目(空库起步,条目不带 locked)。 */
+async function seedOrganized(routes, entries) {
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries },
+  })
+  assert.equal(out.status, 200, '种正式条目失败: ' + out.text)
+}
+
+test('回归:超预算没送进模型的正式条目,不会在草稿里被当成删除', async () => {
+  const { routes } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    settingsValue: { organizeBudgetChars: 3000 },
+    llm: fakeModel('[]'), // 模型说「都不要」:送进去的算它真删,没送进去的不算
+  })
+  await seedOrganized(routes, bigOrganized(40))
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '一条流水', category: 'fact' }] },
+  })
+
+  const out = JSON.parse((await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })).text)
+  assert.equal(out.ok, true)
+  assert.equal(out.meta.budgetChars, 3000, '预算要来自配置')
+  assert.ok(out.meta.droppedOrganized > 0, '40 条约 7800 字塞不进 3000,必须报出漏了多少')
+  assert.equal(out.meta.restoredUnseen, out.meta.droppedOrganized, '漏掉的条数要等于自动保下来的条数')
+
+  // 按 meta 真实上报的「已送达 key」区分看见的与没看见的(同毫秒写入,
+  // id 顺序是随机的,不能拿序号当新旧)。
+  const rows = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  const seen = new Set(out.meta.includedOrganizedKeys)
+  const unseenRows = rows.filter((r) => !seen.has('id:' + r.id))
+  const seenRows = rows.filter((r) => seen.has('id:' + r.id))
+  assert.ok(unseenRows.length > 0 && seenRows.length > 0, '这个夹具必须同时有看见和没看见的')
+
+  const texts = out.draft.map((e) => e.text)
+  for (const r of unseenRows) {
+    assert.ok(texts.includes(r.text), '没送进模型的必须原样留在草稿里')
+    assert.ok(!out.meta.diff.removedEntries.some((x) => x.text === r.text), '也不该出现在「将被删除」里吓人')
+  }
+  for (const r of seenRows) assert.ok(!texts.includes(r.text), '送进模型的条目模型说不要,草稿里才该没有')
+  assert.equal(out.meta.diff.removed, seenRows.length, '只该把「看见的」算进移除')
+})
+
+test('/organize/apply: 没送进模型的正式条目保存时也补回来', async () => {
+  const { routes } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    settingsValue: { organizeBudgetChars: 3000 },
+    llm: fakeModel('[]'),
+  })
+  await seedOrganized(routes, bigOrganized(40))
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '一条流水', category: 'fact' }] },
+  })
+  const draft = JSON.parse((await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })).text)
+  const unseenTexts = draft.draft.map((e) => e.text)
+
+  // 用户在草稿里把条目删光再保存。没送进模型的那些依然不能被删。
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: [],
+      includedOrganizedKeys: draft.meta.includedOrganizedKeys,
+      includedRawKeys: draft.meta.includedRawKeys,
+    },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.restoredUnseen, draft.meta.droppedOrganized)
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text)
+  assert.equal(after.rows.length, draft.meta.droppedOrganized, '没送进模型的条目一条都不能少')
+  for (const t of unseenTexts) assert.ok(after.rows.some((r) => r.text === t), '保下来的正文要一字不差')
+})
+
+test('/organize/apply: 没送进模型的流水留在待整理区,不会被一起归档', async () => {
+  const { routes } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    settingsValue: { organizeBudgetChars: 2000, organizedRawDisposition: 'archive' },
+    llm: fakeModel('[{"category":"fact","text":"整理后的正式条目"}]'),
+  })
+  await seedOrganized(routes, bigOrganized(5))
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: bigOrganized(10, '流水条') },
+  })
+
+  const draft = JSON.parse((await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })).text)
+  assert.equal(draft.ok, true)
+  assert.ok(draft.meta.includedRaw > 0, '剩余预算要给流水')
+  assert.ok(draft.meta.droppedRaw > 0, '10 条流水塞不进剩余预算,必须有漏掉的')
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: draft.draft,
+      includedOrganizedKeys: draft.meta.includedOrganizedKeys,
+      includedRawKeys: draft.meta.includedRawKeys,
+    },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.rawDisposition.moved, draft.meta.includedRaw, '只处置送进模型的那几条')
+  assert.equal(body.rawDisposition.kept, draft.meta.droppedRaw)
+
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  const archived = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=archive')).text).rows
+  assert.equal(rawAfter.length, draft.meta.droppedRaw, '没送进模型的流水要留在待整理区')
+  assert.equal(archived.length, draft.meta.includedRaw, '送进模型的才进归档')
+  // 留下的正是没被送进模型的那几条,进归档的正是送进去的那几条
+  const sent = new Set(draft.meta.includedRawKeys)
+  for (const r of rawAfter) assert.ok(!sent.has('id:' + r.id), '留下的流水不该是送进模型的')
+  for (const r of archived) assert.ok(sent.has('id:' + r.id), '进归档的流水必须送进过模型')
+})
+
+test('/settings/read 和 /settings/write 管得住 organizeBudgetChars', async () => {
+  const { routes, settingsOf } = await boot()
+  const read = JSON.parse((await call(routes, '/dsh-global-memory-api/settings/read')).text)
+  assert.equal(read.editable.organizeBudgetChars, 12000, '默认 12000')
+
+  const w = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { organizeBudgetChars: 30000 }, revision: 0 },
+  })
+  assert.equal(w.status, 200)
+  const wBody = JSON.parse(w.text)
+  assert.equal(wBody.editable.organizeBudgetChars, 30000)
+  assert.equal(settingsOf().organizeBudgetChars, 30000)
+
+  // 越界会被夹在 1000~200000 之间,不会写进离谱的值
+  const low = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/settings/write', {
+      method: 'POST',
+      body: { patch: { organizeBudgetChars: 5 }, revision: wBody.revision },
+    })).text,
+  )
+  assert.equal(low.editable.organizeBudgetChars, 1000)
+  const high = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/settings/write', {
+      method: 'POST',
+      body: { patch: { organizeBudgetChars: 999999 }, revision: low.revision },
+    })).text,
+  )
+  assert.equal(high.editable.organizeBudgetChars, 200000)
+})
+
 // ---------- 可配置分类 ----------
 
 test('/settings/read 带回分类表', async () => {

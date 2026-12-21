@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { makeDomain } from './helpers.mjs'
 import { MemoryStore, WriteLimiter, REJECT } from '../src/store.js'
+import { organizeEntryKey } from '../src/organize.js'
 
 const TABLES = { raw: 'raw', organized: 'organized', archive: 'archive' }
 
@@ -421,6 +422,41 @@ test('disposeRawAfterOrganize 只动 raw,不碰 organized', async () => {
   assert.equal(store.raw.size, 0)
   assert.equal(store.organized.size, 1, '正式条目不受影响')
   assert.equal(store.listOrganized()[0].text, '正式一')
+})
+
+test('disposeRawAfterOrganize: 传了 includedKeys 就只处置送进模型的那几条', async () => {
+  // 预算不够时有些流水根本没进提示词。模型没见过它们,就不能把它们
+  // 跟着一起归档/删除 —— 必须留在 raw 等下次整理。
+  const { store } = makeStore()
+  const a = await store.write({ text: '主人喜欢吃大白饭' })
+  const b = await store.write({ text: '项目放在 D 盘' })
+
+  const r = await store.disposeRawAfterOrganize('archive', { includedKeys: [organizeEntryKey(a.entry)] })
+  assert.deepEqual(r, { ok: true, disposition: 'archive', moved: 1, kept: 1 })
+  assert.equal(store.raw.size, 1, '没送进去的要留在 raw')
+  assert.equal(store.raw.get(b.id).text, '项目放在 D 盘')
+  assert.equal(store.archive.size, 1)
+  assert.equal([...store.archive.entries()][0][1].text, '主人喜欢吃大白饭')
+})
+
+test('disposeRawAfterOrganize: delete 也只删 includedKeys 里的', async () => {
+  const { store } = makeStore()
+  const a = await store.write({ text: '主人喜欢吃大白饭' })
+  const b = await store.write({ text: '项目放在 D 盘' })
+
+  const r = await store.disposeRawAfterOrganize('delete', { includedKeys: [organizeEntryKey(a.entry)] })
+  assert.equal(r.moved, 1)
+  assert.equal(store.raw.size, 1)
+  assert.equal(store.raw.get(b.id).text, '项目放在 D 盘', '没送进去的不能被真删')
+})
+
+test('disposeRawAfterOrganize: includedKeys 为空数组时一条都不动', async () => {
+  const { store } = makeStore()
+  await store.write({ text: '流水一' })
+  const r = await store.disposeRawAfterOrganize('archive', { includedKeys: [] })
+  assert.deepEqual(r, { ok: true, disposition: 'archive', moved: 0, kept: 1 })
+  assert.equal(store.raw.size, 1)
+  assert.equal(store.archive.size, 0)
 })
 
 // ---------- 可配置分类 ----------

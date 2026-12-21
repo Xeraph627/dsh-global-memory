@@ -33,10 +33,13 @@ import {
 import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
 import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
 import {
+  ORGANIZE_INPUT_BUDGET,
   buildOrganizeInput,
   diffOrganize,
+  organizeEntryKey,
   parseOrganizeResult,
   reapplyLocked,
+  reapplyUnseen,
   sortByCategory,
   buildOrganizePrompt,
 } from './src/organize.js'
@@ -165,6 +168,13 @@ export const Config = z.object({
     .default('')
     .volatile()
     .description('AI 整理的 provider。留空 = 跟随宿主当前默认。一般只需填 organizeModel。'),
+  organizeBudgetChars: z
+    .number()
+    .default(ORGANIZE_INPUT_BUDGET)
+    .volatile()
+    .description(
+      'AI 整理一次送给模型的记忆正文预算(字符)。正式条目优先全量带上,剩下的给待整理流水;超出预算没送进模型的条目会原样保留、不参与本次整理。库很大、模型上下文也足够时可以调大,让它一次整理更多。',
+    ),
   organizedRawDisposition: z
     .union(['archive', 'keep', 'delete'])
     .default('archive')
@@ -299,6 +309,13 @@ export function readConfig(config) {
     allowLanAccess: get('allowLanAccess') === true,
     organizeModel: typeof get('organizeModel') === 'string' ? get('organizeModel').trim() : '',
     organizeProvider: typeof get('organizeProvider') === 'string' ? get('organizeProvider').trim() : '',
+    // 整理输入预算。模型上下文够大时可以调高,让一次整理带得动更大的记忆库。
+    organizeBudgetChars: (() => {
+      const n = Number(get('organizeBudgetChars'))
+      return Number.isFinite(n) && n > 0
+        ? Math.max(1000, Math.min(200000, Math.floor(n)))
+        : ORGANIZE_INPUT_BUDGET
+    })(),
     // 整理之后 raw 流水去哪:keep(保留) / archive(归档) / delete(删除)。
     // 默认归档 —— 保留会让下次整理把已整理过的流水再喂一遍,越整越啰嗦。
     organizedRawDisposition: (() => {
@@ -773,11 +790,15 @@ export function apply(ctx, config) {
       return { ok: false, error: 'nothing-to-organize', message: '没有待整理的流水条目' }
     }
 
+    const budgetChars = Math.max(
+      1000,
+      Math.min(200000, Number(options.budgetChars !== undefined ? options.budgetChars : cfg.organizeBudgetChars) || ORGANIZE_INPUT_BUDGET),
+    )
     const input = buildOrganizeInput({
       organized: current,
       raw,
       instruction: options.instruction,
-      budgetChars: options.budgetChars,
+      budgetChars,
       categories: cfg.categories,
     })
 
@@ -820,8 +841,14 @@ export function apply(ctx, config) {
       }
     }
 
-    // 用户亲手锁定的条目一律补回来 —— 整理了也不能动它们。
-    const locked = reapplyLocked(parsed.entries, current, cfg.categories)
+    // 这次根本没送进模型的正式条目(预算截断掉的)一律原样保留 ——
+    // 模型没见过它们,不能因为草稿里没有就当被删。
+    const seenOrganized = new Set(input.includedOrganizedKeys)
+    const unseen = current.filter((entry) => !seenOrganized.has(organizeEntryKey(entry)))
+    const unseenKept = reapplyUnseen(parsed.entries, unseen, cfg.categories)
+
+    // 用户亲手锁定的条目也一律补回来 —— 整理了也不能动它们。
+    const locked = reapplyLocked(unseenKept.entries, current, cfg.categories)
     const draft = sortByCategory(locked.entries, cfg.categories)
 
     return {
@@ -831,9 +858,16 @@ export function apply(ctx, config) {
         // 草稿只是预览,真正落盘走 /organize/apply
         diff: diffOrganize(draft, current, cfg.categories),
         restoredLocked: locked.restored,
+        // 未送进模型而被自动保下来的条数;前端保存时要把这两个 key 列表带回来
+        restoredUnseen: unseenKept.restored,
+        includedOrganizedKeys: input.includedOrganizedKeys,
+        includedRawKeys: input.includedRawKeys,
+        droppedOrganized: input.droppedOrganized,
+        organizedCount: current.length,
         includedRaw: input.includedRaw,
         droppedRaw: input.droppedRaw,
         rawCount: raw.length,
+        budgetChars,
         provider: route.provider,
         model: route.model,
         source: route.source,
@@ -1038,6 +1072,7 @@ export function apply(ctx, config) {
             provider: typeof body?.provider === 'string' ? body.provider : undefined,
             model: typeof body?.model === 'string' ? body.model : undefined,
             instruction: typeof body?.instruction === 'string' ? body.instruction : undefined,
+            budgetChars: typeof body?.budgetChars === 'number' ? body.budgetChars : undefined,
           })
           if (!out.ok) {
             // nothing-to-organize 是「没什么可整理」,不是错误,用 200 让界面说人话
@@ -1068,7 +1103,21 @@ export function apply(ctx, config) {
             })),
             cfg.categories,
           )
-          const locked = reapplyLocked(cleaned, current, cfg.categories)
+
+          // 同上:草稿生成时没送进模型的正式条目,保存时再补一次。
+          // 前端把当时的「已送达 key」带回来;没带(旧前端/直接调接口)就不做这层。
+          // 两层都做是故意的:draft 里已补过,但用户可能对着草稿删改过,
+          // 或者这份草稿放了很久才点保存,以保存这一刻的正式条目为准。
+          let forLock = cleaned
+          let restoredUnseen = 0
+          if (Array.isArray(body?.includedOrganizedKeys)) {
+            const seen = new Set(body.includedOrganizedKeys)
+            const unseen = current.filter((entry) => !seen.has(organizeEntryKey(entry)))
+            const unseenKept = reapplyUnseen(cleaned, unseen, cfg.categories)
+            forLock = unseenKept.entries
+            restoredUnseen = unseenKept.restored
+          }
+          const locked = reapplyLocked(forLock, current, cfg.categories)
 
           const result = await s.replaceOrganized(locked.entries, {
             by: 'user',
@@ -1085,7 +1134,11 @@ export function apply(ctx, config) {
           // 这里用 refreshConfig() 而不是启动时的 cfg:用户可能刚在设置页改过
           // 「整理后待整理条目去哪」,不重读就会按旧值走。
           refreshConfig()
-          const disposed = await s.disposeRawAfterOrganize(cfg.organizedRawDisposition)
+          // 只处置这次送进模型的流水:被预算挡在提示词外的那些留在 raw,
+          // 下次再整理;否则它们会无声无息地被归档/删除,从没被整理过。
+          const disposed = await s.disposeRawAfterOrganize(cfg.organizedRawDisposition, {
+            includedKeys: Array.isArray(body?.includedRawKeys) ? body.includedRawKeys : undefined,
+          })
 
           return {
             body: {
@@ -1093,6 +1146,7 @@ export function apply(ctx, config) {
               written: result.written,
               generationId: result.generationId,
               restoredLocked: locked.restored,
+              restoredUnseen,
               rawDisposition: disposed,
               stats: s.stats(),
             },
@@ -1121,6 +1175,8 @@ export function apply(ctx, config) {
       organizedRawDisposition: (v) => (v === 'keep' || v === 'delete' ? v : 'archive'),
       organizeModel: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
       organizeProvider: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
+      organizeBudgetChars: (v) =>
+        Math.max(1000, Math.min(200000, Math.floor(Number(v) || 0) || ORGANIZE_INPUT_BUDGET)),
       // 分类表:归一化之后再存,别把脏数据写进配置文件。
       // 传空数组表示「回到内置表」,存成 [] 让配置里保持干净。
       categories: (v) => (Array.isArray(v) && v.length > 0 ? normalizeCategoryList(v) : []),
@@ -1182,6 +1238,7 @@ export function apply(ctx, config) {
       organizedRawDisposition: cfg.organizedRawDisposition,
       organizeModel: cfg.organizeModel,
       organizeProvider: cfg.organizeProvider,
+      organizeBudgetChars: cfg.organizeBudgetChars,
       autoRecall: cfg.autoRecall,
       recallMaxResults: cfg.recallMaxResults,
       recallMinScore: cfg.recallMinScore,
