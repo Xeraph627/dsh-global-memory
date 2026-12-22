@@ -39,6 +39,10 @@
         #   keep    = 原样保留。注意:下次整理会把它们再喂一遍
         #   delete  = 直接删除,不可恢复
         organizedRawDisposition: archive
+        # 分批 AI 整理时,待整理流水按什么范围参与。
+        #   selected = 只整理勾选分类里的流水,和正式条目同一个范围(默认)
+        #   all      = 旧行为,即使勾了分类也把全部流水送进每一批,不按分类筛
+        organizeBatchRawScope: selected
         # 记忆分类表。留空 = 用内置的六个:
         #   user(关于用户) / project(项目与环境) / rule(长期规则)
         #   / fact(事实) / meme(梗与名场面) / other(其它)

@@ -182,6 +182,7 @@ function settingsReadResponse(overrides = {}) {
       injectBudgetChars: 4000,
       maxWritesPerTurn: 3,
       organizedRawDisposition: 'archive',
+      organizeBatchRawScope: 'selected',
       organizeModel: '',
       organizeProvider: '',
       organizeBudgetChars: 12000,
@@ -1415,6 +1416,8 @@ test('AI 整理:分批草稿显示「这批只整理哪些分类」', async () =
             restoredUnseen: 2,
             scopeCategories: ['fact'],
             outOfScope: 2,
+            rawOutOfScope: 3,
+            batchRawScope: 'selected',
           },
         })
       }
@@ -1434,6 +1437,7 @@ test('AI 整理:分批草稿显示「这批只整理哪些分类」', async () =
   const text = textOf(React.render(section.Component({ close() {} })))
   assert.ok(text.includes('这批只整理'), '要说明这批的范围:' + text)
   assert.ok(text.includes('其余 2 条原样没动'), '要说清批外没被碰')
+  assert.ok(text.includes('另有 3 条不属于这些分类的流水也原样没动'), '批外流水也要说清没被碰:' + text)
 })
 
 test('AI 整理:分批草稿保存时把 scopeCategories 带回 apply', async () => {
@@ -1476,6 +1480,96 @@ test('AI 整理:分批草稿保存时把 scopeCategories 带回 apply', async ()
 
   assert.equal(posts.length, 1)
   assert.deepEqual(posts[0].scopeCategories, ['fact', 'rule'], '分批范围要带回保存接口当兜底')
+})
+
+test('选项:分批时流水范围默认按勾选分类,切到全部流水会写配置', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        return settingsReadResponse({ organizeBatchRawScope: 'all' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const radios = find(
+    tree,
+    (n) => n.type === 'input' && n.props.type === 'radio' && n.props.name === 'gm-batch-raw-scope',
+  )
+  assert.equal(radios.length, 2, '两个范围各一个单选')
+  assert.equal(radios[0].props.checked, true, '默认只整理勾选分类的流水')
+  assert.equal(radios[1].props.checked, false)
+  const text = textOf(tree)
+  assert.ok(text.includes('分批整理时流水怎么算'), '要有这个选项')
+  assert.ok(text.includes('只整理勾选分类的流水'), '要写清默认范围')
+  assert.ok(text.includes('全部流水都参与每一批'), '要给出回退到旧行为的选项')
+
+  await radios[1].props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].patch.organizeBatchRawScope, 'all', '选旧行为要把 all 写进配置')
+
+  tree = React.render(section.Component({ close() {} }))
+  const after = find(
+    tree,
+    (n) => n.type === 'input' && n.props.type === 'radio' && n.props.name === 'gm-batch-raw-scope',
+  )
+  assert.equal(after[1].props.checked, true, '保存后回填成选中的旧行为')
+})
+
+test('AI 整理:选项切到全部流水后,分批提示和草稿说明都如实改口', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse({ organizeBatchRawScope: 'all' })
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '一条', category: 'fact' }],
+          meta: {
+            diff: { added: 1, removed: 0, kept: 0 },
+            restoredLocked: 0,
+            restoredUnseen: 0,
+            scopeCategories: ['fact'],
+            outOfScope: 2,
+            rawOutOfScope: 0,
+            batchRawScope: 'all',
+            batchRaw: true,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const boxes = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox' && n.props['data-batch'])
+  boxes[0].props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  let text = textOf(tree)
+  assert.ok(text.includes('当前选项让全部流水都参与每一批'), '旧行为下分批提示不能再说没勾的流水也原样保留:' + text)
+
+  await buttonByText(tree, '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('当前选项：全部流水都参与每一批'), '草稿顶部要说明这次流水没按分类筛:' + text)
 })
 
 // ---------- 回退界面 ----------

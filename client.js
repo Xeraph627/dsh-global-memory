@@ -414,8 +414,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.batchLabel': '分批整理',
         'org.batchAll': '不勾 = 整库一起整理',
         'org.batchPicked': '已选 {n} 类，只整理这些',
-        'org.batchHint': '没勾的分类这次一律原样保留，不会被删也不会被改。库很大、一次装不下时，分几次把各分类整理干净。',
+        'org.batchHint': '默认只整理勾选的分类——正式条目和流水都按分类筛。没勾的原样保留，不会被删也不会被改。库很大、一次装不下时，分几次把各分类整理干净。',
+        'org.batchHintLegacy': '没勾的分类里，正式条目原样保留；但当前选项让全部流水都参与每一批，不按分类筛。想只整理勾选分类的流水，可在「选项」里改。',
         'org.batchScope': '这批只整理 {cats}；其余 {n} 条原样没动。',
+        'org.batchScopeRaw': '另有 {n} 条不属于这些分类的流水也原样没动，留在待整理区。',
+        'org.batchScopeAllRaw': '当前选项：全部流水都参与每一批，不按分类筛。',
         'org.drop': '删掉这条',
         'org.apply': '确认并保存',
         'org.applying': '保存中…',
@@ -529,6 +532,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.raw.keep': '原样保留',
         'opt.raw.delete': '直接删除(不可恢复)',
         'opt.raw.deleteWarn': '删除不可恢复。归档能找回,除非你确定不要了,否则别选这个。',
+        'opt.batchRawScope': '分批整理时流水怎么算',
+        'opt.batchRawScopeHint': '默认只整理勾选分类里的流水，和正式条目同一个范围。想回到旧版「每一批都带上全部流水」，选「全部流水」。',
+        'opt.batchRaw.selected': '只整理勾选分类的流水（默认）',
+        'opt.batchRaw.all': '全部流水都参与每一批（旧行为）',
         'opt.organizeModel': 'AI 整理用哪个模型',
         'opt.organizeModelHint': '留空 = 跟随你当前会话的默认模型。',
         'opt.organizeBudgetChars': 'AI 整理输入预算（字）',
@@ -629,8 +636,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.batchLabel': 'Organize in batches',
         'org.batchAll': 'Nothing selected = whole library',
         'org.batchPicked': '{n} categories selected — only these are organized',
-        'org.batchHint': 'Unselected categories stay exactly as they are — nothing in them is deleted or rewritten. Use this when the library is too big for one run.',
+        'org.batchHint': 'By default only the checked categories are organized — both organized entries and pending entries are filtered by category. Unchecked ones stay exactly as they are: nothing is deleted or rewritten. Use this when the library is too big for one run.',
+        'org.batchHintLegacy': 'Organized entries in unchecked categories stay untouched, but your current option sends every pending entry into each batch regardless of category. Change it in Options to filter pending entries by the checked categories.',
         'org.batchScope': 'This batch only covers {cats}; the other {n} entries were left untouched.',
+        'org.batchScopeRaw': '{n} pending entries outside these categories were also left untouched and stay pending.',
+        'org.batchScopeAllRaw': 'Current option: every pending entry joins each batch, regardless of category.',
         'org.drop': 'Remove',
         'org.apply': 'Save draft',
         'org.applying': 'Saving…',
@@ -734,6 +744,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.raw.keep': 'Keep as is',
         'opt.raw.delete': 'Delete (not recoverable)',
         'opt.raw.deleteWarn': 'Deletion is permanent. Archive can be recovered; do not pick this unless you are sure.',
+        'opt.batchRawScope': 'Pending entries in a batched organize',
+        'opt.batchRawScopeHint': 'By default a batch only takes pending entries whose category is checked, the same scope as organized entries. Pick "all pending" to restore the old behavior where every batch received every pending entry.',
+        'opt.batchRaw.selected': 'Only checked categories (default)',
+        'opt.batchRaw.all': 'All pending entries in every batch (old behavior)',
         'opt.categories': 'Memory categories',
         'opt.categoriesHint': 'Existing entries are not migrated when you change this: a category missing from the new list shows as "Other", and you can fix each entry above. Empty = the six built-in categories.',
         'opt.categoriesReset': 'Restore built-in categories',
@@ -1114,7 +1128,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * 所以这里**绝不**把模型结果直接落盘,`phase` 只有三态:
      * idle(还没开始) / review(草稿待确认) / done(已保存)。
      */
-    const OrganizeBlock = ({ t, onApplied }) => {
+    const OrganizeBlock = ({ t, onApplied, rawAll = false }) => {
       const [phase, setPhase] = React.useState('idle')
       const [entries, setEntries] = React.useState([])
       const [meta, setMeta] = React.useState(null)
@@ -1135,8 +1149,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         setErr('')
         try {
           // 勾了分类就只整理这几类;一个都没勾就整库整理(旧行为)。
-          // 带流水只在「不分批」或「第一批」时 —— 流水没有可靠的分类归属,
-          // 每批都喂一遍只会让模型反复加工同一批素材。
+          // 流水带不带、带哪些由服务端按配置决定:默认只带勾选分类里的
+          // 流水,选项设成「全部流水」时才是旧行为(每批都带全部流水)。
           const payload = {}
           if (batchCategories.length > 0) {
             payload.scopeCategories = batchCategories
@@ -1300,7 +1314,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               ),
             ),
             batchCategories.length > 0
-              ? React.createElement('div', { className: 'gm-hint' }, t('org.batchHint'))
+              ? React.createElement('div', { className: 'gm-hint' }, rawAll ? t('org.batchHintLegacy') : t('org.batchHint'))
               : null,
           ),
         )
@@ -1339,6 +1353,20 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
                 }),
               ),
             )
+            if ((meta.rawOutOfScope || 0) > 0) {
+              children.push(
+                React.createElement(
+                  'div',
+                  { className: 'gm-hint', key: 'batchScopeRaw' },
+                  t('org.batchScopeRaw', { n: meta.rawOutOfScope }),
+                ),
+              )
+            }
+            if (meta.batchRawScope === 'all' && meta.batchRaw !== false) {
+              children.push(
+                React.createElement('div', { className: 'gm-hint', key: 'batchScopeAllRaw' }, t('org.batchScopeAllRaw')),
+              )
+            }
           }
           // 预算不够、有东西没送进模型时必须让用户看见。模型只能整理它看到的;
           // 悄悄少给一截,用户就会以为这份草稿是「全量整理」的结果。
@@ -1981,7 +2009,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * @param {{ t: Function }} props 文案
      * @returns {object} 选项块
      */
-    const OptionsBlock = ({ t }) => {
+    const OptionsBlock = ({ t, onEditable }) => {
       const [state, setState] = React.useState(null)
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
@@ -1995,6 +2023,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           const out = await api('/settings/read')
           if (out && out.ok) {
             setState(out)
+            if (typeof onEditable === 'function') onEditable(out.editable || {})
             // 顺手把分类表同步过来 —— 这是客户端唯一拿得到分类表的入口,
             // 主面板靠订阅它来换分组。
             if (out.categories !== undefined) setActiveCategories(out.categories)
@@ -2060,6 +2089,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             )
             // 分类表变了要让主面板跟着换分组
             if (Array.isArray(out.categories)) setActiveCategories(out.categories)
+            if (typeof onEditable === 'function') onEditable(out.editable || {})
             setNote(t('opt.saved'))
           } else {
             // 冲突时后端会带回最新 revision:先接住它,再提示用户重试
@@ -2357,6 +2387,38 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         ),
       )
 
+      // 分批整理时流水按什么范围参与:两选一单选。默认只整理勾选分类的流水。
+      const batchRaw = ed.organizeBatchRawScope === 'all' ? 'all' : 'selected'
+      const batchRawBlock = React.createElement(
+        'div',
+        { className: 'gm-optrow gm-optrowTop' },
+        React.createElement(
+          'span',
+          { className: 'gm-opttext' },
+          React.createElement('span', { className: 'gm-optlabel' }, t('opt.batchRawScope')),
+          React.createElement('span', { className: 'gm-hint' }, t('opt.batchRawScopeHint')),
+        ),
+        React.createElement(
+          'div',
+          { className: 'gm-choices' },
+          ['selected', 'all'].map((mode) =>
+            React.createElement(
+              'label',
+              { className: 'gm-choice' + (batchRaw === mode ? ' on' : ''), key: mode },
+              React.createElement('input', {
+                type: 'radio',
+                name: 'gm-batch-raw-scope',
+                'data-batch-raw': mode,
+                checked: batchRaw === mode,
+                disabled: busy,
+                onChange: () => write('organizeBatchRawScope', mode),
+              }),
+              React.createElement('span', null, t('opt.batchRaw.' + mode)),
+            ),
+          ),
+        ),
+      )
+
       return React.createElement(
         'div',
         { className: 'gm-opt' },
@@ -2394,6 +2456,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         }),
         toggle('allowNewCategories', t('opt.allowNewCategories'), t('opt.allowNewCategoriesHint')),
         dispositionBlock,
+        batchRawBlock,
         modelPicker(),
         number('organizeBudgetChars', t('opt.organizeBudgetChars'), t('opt.organizeBudgetCharsHint'), 1000, 200000),
 
@@ -2644,6 +2707,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [expanded, setExpanded] = React.useState({})
       // 分类表的版本号。宿主改了分类表就让这个变,触发重新分组。
       const [, bumpCategories] = React.useState(categoriesVersion)
+      // 选项里的「分批时全部流水都参与」是否开着。整理区块要靠它把分批
+      // 提示写准:默认只整理勾选分类的流水,旧行为则是每批带上全部流水。
+      const [organizeRawAll, setOrganizeRawAll] = React.useState(false)
 
       // 订阅分类表变化:设置页改完分类,主面板要跟着换分组,不然用户
       // 得手动刷新页面才能看到新分类。
@@ -2887,9 +2953,12 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           : null,
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
         React.createElement('div', { className: 'gm-sep' }),
-        React.createElement(OptionsBlock, { t }),
+        React.createElement(OptionsBlock, {
+          t,
+          onEditable: (editable) => setOrganizeRawAll(Boolean(editable) && editable.organizeBatchRawScope === 'all'),
+        }),
         React.createElement('div', { className: 'gm-sep' }),
-        React.createElement(OrganizeBlock, { t, onApplied: () => load('organized') }),
+        React.createElement(OrganizeBlock, { t, rawAll: organizeRawAll, onApplied: () => load('organized') }),
         React.createElement('div', { className: 'gm-sep' }),
         React.createElement(RollbackBlock, { t, onRolledBack: () => load('organized') }),
         React.createElement('div', { className: 'gm-sep' }),

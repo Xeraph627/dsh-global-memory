@@ -366,6 +366,27 @@ test('readConfig 能解包 volatile 句柄,不会把 true 读成 false', () => {
   assert.equal(plain.organizeModel, 'm1', '字符串要 trim')
 })
 
+test('Config:分批时流水默认按勾选分类筛,可切回 all 旧行为', () => {
+  // 默认:分批整理只整理勾选分类里的流水,和正式条目同一个范围。
+  assert.equal(plugin.readConfig(plugin.Config({})).organizeBatchRawScope, 'selected')
+  // 显式切回旧行为:分批时全部流水都参与。
+  assert.equal(
+    plugin.readConfig(plugin.Config({ organizeBatchRawScope: 'all' })).organizeBatchRawScope,
+    'all',
+  )
+  // 普通对象和认不出的值都兜到默认 selected。
+  assert.equal(plugin.readConfig({ organizeBatchRawScope: 'all' }).organizeBatchRawScope, 'all')
+  assert.equal(plugin.readConfig({ organizeBatchRawScope: 'nonsense' }).organizeBatchRawScope, 'selected')
+
+  // 这个选项要能在界面里改,必须标 volatile。
+  const refs = Object.values(plugin.Config.toJSON().refs || {})
+  const f = refs.find(
+    (r) => typeof r.meta?.description === 'string' && r.meta.description.includes('分批 AI 整理') && r.meta.description.includes('流水'),
+  )
+  assert.ok(f, 'Config 里要有 organizeBatchRawScope 字段')
+  assert.equal(f.meta.volatile, true, '分批流水范围必须在选项界面里能改')
+})
+
 test('可改字段必须标 volatile,否则宿主拒绝写配置', () => {
   // 回归用例。宿主的 settings 服务只把标了 meta.volatile 的字段当成
   // 「可以不重挂载就改」的活字段;一个都没有时 volatileForm() 返回

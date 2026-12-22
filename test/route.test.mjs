@@ -1110,6 +1110,192 @@ test('/organize/draft 分批时 includeRaw:false 不带流水进提示词', asyn
   assert.doesNotMatch(llmCalls[0].messages[0].content[0].text, /这批不该带的流水/, '后续批不该重复喂流水')
 })
 
+test('/organize/draft 分批默认连流水也只看勾选的分类', async () => {
+  const { routes, llmCalls } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    llm: fakeModel('[{"category":"fact","text":"事实类整理后的条目"}]'),
+  })
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+  ])
+  // raw 里的流水同样带分类:一条 fact、一条 rule
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: {
+      entries: [
+        { text: '事实类的流水', category: 'fact' },
+        { text: '规则类的流水', category: 'rule' },
+      ],
+    },
+  })
+
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['fact'] },
+    })).text,
+  )
+  assert.equal(out.ok, true)
+  assert.equal(out.meta.batchRawScope, 'selected', '默认只整理勾选分类的流水')
+  assert.equal(out.meta.rawOutOfScope, 1, '批外还有一条 rule 流水没动')
+  assert.equal(out.meta.includedRaw, 1, '只送进 fact 那一条流水')
+  assert.equal(out.meta.droppedRaw, 0, '批外流水不算预算截断')
+
+  const sent = llmCalls[0].messages[0].content[0].text
+  assert.match(sent, /事实类的流水/, '勾中的 fact 流水要进提示词')
+  assert.doesNotMatch(sent, /规则类的流水/, '没勾的 rule 流水不该进提示词')
+
+  const applied = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: out.draft,
+      includedOrganizedKeys: out.meta.includedOrganizedKeys,
+      includedRawKeys: out.meta.includedRawKeys,
+      scopeCategories: ['fact'],
+    },
+  })
+  assert.equal(applied.status, 200)
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  const archived = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=archive')).text).rows
+  assert.deepEqual(rawAfter.map((r) => r.text), ['规则类的流水'], '批外流水要原样留在待整理区')
+  assert.deepEqual(archived.map((r) => r.text), ['事实类的流水'], '只有本批整理过的流水才被归档')
+})
+
+test('/organize/draft 选项为 all 时回到旧行为:分批也带上全部流水', async () => {
+  const { routes, llmCalls } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    settingsValue: { organizeBatchRawScope: 'all' },
+    llm: fakeModel('[{"category":"fact","text":"事实类整理后的条目"}]'),
+  })
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+  ])
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: {
+      entries: [
+        { text: '事实类的流水', category: 'fact' },
+        { text: '规则类的流水', category: 'rule' },
+      ],
+    },
+  })
+
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['fact'] },
+    })).text,
+  )
+  assert.equal(out.ok, true)
+  assert.equal(out.meta.batchRawScope, 'all')
+  assert.equal(out.meta.rawOutOfScope, 0, '旧行为不按分类筛流水')
+  assert.equal(out.meta.includedRaw, 2, '两条流水都要进提示词')
+
+  const sent = llmCalls[0].messages[0].content[0].text
+  assert.match(sent, /事实类的流水/)
+  assert.match(sent, /规则类的流水/, '旧行为下批外分类的流水也照旧送进模型')
+  assert.doesNotMatch(sent, /规则类的一条/, '正式条目仍然只送勾选分类')
+
+  const applied = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: out.draft,
+      includedOrganizedKeys: out.meta.includedOrganizedKeys,
+      includedRawKeys: out.meta.includedRawKeys,
+      scopeCategories: ['fact'],
+    },
+  })
+  assert.equal(applied.status, 200)
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  assert.equal(rawAfter.length, 0, '旧行为下送进模型的流水按原去向处理')
+})
+
+test('/organize/apply 分批兜底也不会处置批外分类的流水', async () => {
+  // 前端漏传 includedRawKeys 时,新默认下也只能处置本批分类的流水。
+  const { routes } = await boot({ selection: { provider: 'p', model: 'm' } })
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+  ])
+  const imported = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/import/apply', {
+      method: 'POST',
+      body: {
+        entries: [
+          { text: '事实类的流水', category: 'fact' },
+          { text: '规则类的流水', category: 'rule' },
+        ],
+      },
+    })).text,
+  )
+  assert.equal(imported.ok, true)
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '只留下这条事实', category: 'fact' }], scopeCategories: ['fact'] },
+  })
+  assert.equal(out.status, 200)
+
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  const archived = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=archive')).text).rows
+  assert.deepEqual(rawAfter.map((r) => r.text), ['规则类的流水'], '批外流水必须原样留在待整理区')
+  assert.deepEqual(archived.map((r) => r.text), ['事实类的流水'], '只处置本批分类里的流水')
+  const organizedAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  assert.ok(organizedAfter.some((r) => r.text === '规则类的一条'), '批外正式条目也仍然原样保留')
+})
+
+test('/organize/apply 收到批外流水的 key 也不会处置它们', async () => {
+  const { routes } = await boot({ selection: { provider: 'p', model: 'm' } })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: {
+      entries: [
+        { text: '事实类的流水', category: 'fact' },
+        { text: '规则类的流水', category: 'rule' },
+      ],
+    },
+  })
+  const rawBefore = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: [{ text: '整理后的正式条目', category: 'fact' }],
+      includedOrganizedKeys: [],
+      includedRawKeys: rawBefore.map((r) => 'id:' + r.id),
+      scopeCategories: ['fact'],
+    },
+  })
+  assert.equal(out.status, 200)
+  const rawAfter = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=raw')).text).rows
+  assert.deepEqual(rawAfter.map((r) => r.text), ['规则类的流水'], '默认分批时批外流水绝不能被顺手处置')
+})
+
+test('/settings/read 和 /settings/write 管得住 organizeBatchRawScope', async () => {
+  const { routes, settingsOf } = await boot()
+  const read = JSON.parse((await call(routes, '/dsh-global-memory-api/settings/read')).text)
+  assert.equal(read.editable.organizeBatchRawScope, 'selected', '默认只整理勾选分类的流水')
+
+  const w = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { organizeBatchRawScope: 'all' }, revision: 0 },
+  })
+  assert.equal(w.status, 200)
+  const wBody = JSON.parse(w.text)
+  assert.equal(wBody.editable.organizeBatchRawScope, 'all')
+  assert.equal(settingsOf().organizeBatchRawScope, 'all')
+
+  // 认不出的值回到默认的 selected,不写脏数据进去
+  const bad = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/settings/write', {
+      method: 'POST',
+      body: { patch: { organizeBatchRawScope: 'nonsense' }, revision: wBody.revision },
+    })).text,
+  )
+  assert.equal(bad.editable.organizeBatchRawScope, 'selected')
+})
+
 // ---------- 可配置分类 ----------
 
 test('/settings/read 带回分类表', async () => {

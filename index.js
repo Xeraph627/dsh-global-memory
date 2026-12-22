@@ -182,6 +182,15 @@ export const Config = z.object({
     .description(
       'AI 整理成功之后,那些已被整理进正式条目的「待整理」流水怎么处理。archive = 收进归档(可找回,默认);keep = 原样保留;delete = 删除(不可恢复)。',
     ),
+  organizeBatchRawScope: z
+    .union(['selected', 'all'])
+    .default('selected')
+    .volatile()
+    .description(
+      '分批 AI 整理时,待整理流水按什么范围参与。' +
+        'selected = 只整理勾选分类里的流水(默认,和正式条目同一个范围);' +
+        'all = 旧行为,即使勾了分类也把全部流水送进模型,不按分类筛选。',
+    ),
   categories: z
     .array(z.any())
     .default([])
@@ -321,6 +330,11 @@ export function readConfig(config) {
     organizedRawDisposition: (() => {
       const v = get('organizedRawDisposition')
       return v === 'keep' || v === 'delete' ? v : 'archive'
+    })(),
+    // 分批整理时流水参不参与分类筛选:selected(只整理勾选分类的流水,默认) / all(全部流水,旧行为)。
+    organizeBatchRawScope: (() => {
+      const v = get('organizeBatchRawScope')
+      return v === 'all' ? 'all' : 'selected'
     })(),
     // 分类表。归一化在这里做一次,后面各处直接读 cfg.categories。
     categories: normalizeCategoryList(get('categories')),
@@ -767,6 +781,9 @@ export function apply(ctx, config) {
    */
   async function generateOrganizeDraft(options = {}) {
     const s = await needStore()
+    // 界面上的选项改完会刷新配置;这里再读一次,保证直接改文件或别处改过时
+    // 也能按最新的「流水参不参与分批筛选」来生成草稿。
+    refreshConfig()
 
     const llm = (() => {
       try {
@@ -801,10 +818,16 @@ export function apply(ctx, config) {
 
     // 本批要处理的正式条目。不在本批的一律不进提示词,后面也一律原样保留。
     const currentInScope = current.filter(inScope)
-    // 流水没有可靠的分类归属(模型写进来时可能就归到了兜底),所以分批时
-    // 只在第一批里带上流水,避免每批都重复喂同一批流水。
+    // 流水写入时也带分类(经过 safeCategory 归一)。分批整理时默认和正式
+    // 条目用同一个范围:只把「分类在本批里」的流水送进模型,别的一律留在
+    // 待整理区,等整理到它所属的分类时再处理。选项 organizeBatchRawScope
+    // 设成 'all' 可以回到 0.3.0 的行为:每批都带上全部流水,不按分类筛。
+    const rawScopeMode = cfg.organizeBatchRawScope === 'all' ? 'all' : 'selected'
+    const rawScoped = scope === null || rawScopeMode === 'all' ? raw : raw.filter(inScope)
     const takeRaw = options.includeRaw !== false
-    const rawForPrompt = takeRaw ? raw : []
+    const rawForPrompt = takeRaw ? rawScoped : []
+    // 被分类范围挡在批外的流水条数(预算截断不算在这里,那个走 droppedRaw)。
+    const rawOutOfScope = raw.length - rawScoped.length
     if (currentInScope.length === 0 && rawForPrompt.length === 0) {
       return { ok: false, error: 'nothing-to-organize', message: '这批分类下没有可整理的条目' }
     }
@@ -896,6 +919,11 @@ export function apply(ctx, config) {
         scopeCategories: scope === null ? null : [...scope],
         outOfScope,
         batchRaw: takeRaw,
+        // 分批时流水按什么范围筛:selected = 只跟勾选分类;all = 旧行为全部流水。
+        // 不分批时没有「批内分类」可言,给 null。
+        batchRawScope: scope === null ? null : rawScopeMode,
+        // 因为分类不在本批而原样留在待整理区的流水条数
+        rawOutOfScope,
         provider: route.provider,
         model: route.model,
         source: route.source,
@@ -1127,7 +1155,8 @@ export function apply(ctx, config) {
             budgetChars: typeof body?.budgetChars === 'number' ? body.budgetChars : undefined,
             // 分批:只整理这几类。不传 = 整库(旧行为)。
             scopeCategories: Array.isArray(body?.scopeCategories) ? body.scopeCategories : undefined,
-            // 分批时默认第一批带流水、后续批不带(流水没有可靠分类归属)
+            // 要不要带流水。默认带;分批时带哪些由配置 organizeBatchRawScope 决定
+            // (默认只带勾选分类里的流水,'all' 则带全部流水)。
             includeRaw: body?.includeRaw !== false,
           })
           if (!out.ok) {
@@ -1206,8 +1235,27 @@ export function apply(ctx, config) {
           refreshConfig()
           // 只处置这次送进模型的流水:被预算挡在提示词外的那些留在 raw,
           // 下次再整理;否则它们会无声无息地被归档/删除,从没被整理过。
+          //
+          // 默认分批整理时流水也按分类筛,所以批外分类的流水绝不能因为
+          // 没带 key 列表就被顺手处置掉。这里按和 draft 相同的范围兜一层:
+          // 即使前端只给了 scopeCategories,也只动本批分类里的流水。
+          const rawScopeMode = cfg.organizeBatchRawScope === 'all' ? 'all' : 'selected'
+          const rawAllowed = (row) =>
+            applyScope === null || rawScopeMode === 'all' || applyScope.has(safeCategory(row?.category, cfg.categories))
+          let rawKeys
+          if (Array.isArray(body?.includedRawKeys)) {
+            // 带了 key 列表也按分类范围过一遍:批外流水即便出现在列表里也不处置。
+            const wanted = new Set(body.includedRawKeys)
+            rawKeys = s
+              .listRaw()
+              .filter((row) => wanted.has(organizeEntryKey(row)) && rawAllowed(row))
+              .map(organizeEntryKey)
+          } else if (applyScope !== null && rawScopeMode !== 'all') {
+            // 没带 key 列表时,新默认下只能处置本批分类里的流水。
+            rawKeys = s.listRaw().filter(rawAllowed).map(organizeEntryKey)
+          }
           const disposed = await s.disposeRawAfterOrganize(cfg.organizedRawDisposition, {
-            includedKeys: Array.isArray(body?.includedRawKeys) ? body.includedRawKeys : undefined,
+            includedKeys: rawKeys,
           })
 
           return {
@@ -1243,6 +1291,7 @@ export function apply(ctx, config) {
       injectBudgetChars: (v) => Math.max(200, Math.min(20000, Math.floor(Number(v) || 0) || 4000)),
       maxWritesPerTurn: (v) => Math.max(1, Math.min(20, Math.floor(Number(v) || 0) || DEFAULT_MAX_WRITES_PER_TURN)),
       organizedRawDisposition: (v) => (v === 'keep' || v === 'delete' ? v : 'archive'),
+      organizeBatchRawScope: (v) => (v === 'all' ? 'all' : 'selected'),
       organizeModel: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
       organizeProvider: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
       organizeBudgetChars: (v) =>
@@ -1306,6 +1355,7 @@ export function apply(ctx, config) {
       injectBudgetChars: cfg.injectBudgetChars,
       maxWritesPerTurn: cfg.maxWritesPerTurn,
       organizedRawDisposition: cfg.organizedRawDisposition,
+      organizeBatchRawScope: cfg.organizeBatchRawScope,
       organizeModel: cfg.organizeModel,
       organizeProvider: cfg.organizeProvider,
       organizeBudgetChars: cfg.organizeBudgetChars,
