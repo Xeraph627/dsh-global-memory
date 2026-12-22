@@ -964,6 +964,152 @@ test('/settings/read 和 /settings/write 管得住 organizeBudgetChars', async (
   assert.equal(high.editable.organizeBudgetChars, 200000)
 })
 
+// ---------- 分批整理 ----------
+
+test('/organize/draft 只整理选定的分类,其余原样保留', async () => {
+  const { routes, llmCalls } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    llm: fakeModel('[{"category":"fact","text":"事实类整理后的条目"}]'),
+  })
+  // 三个分类各一条正式记忆
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+    { text: '用户类的一条', category: 'user' },
+  ])
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '一条流水', category: 'fact' }] },
+  })
+
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['fact'] },
+    })).text,
+  )
+  assert.equal(out.ok, true)
+  assert.deepEqual(out.meta.scopeCategories, ['fact'])
+  assert.equal(out.meta.outOfScope, 2, '批外还有两条没碰')
+
+  // 提示词里只该出现 fact 那条,别的分类不进模型
+  const sent = llmCalls[0].messages[0].content[0].text
+  assert.match(sent, /事实类的一条/)
+  assert.doesNotMatch(sent, /规则类的一条/, '批外条目不该进提示词')
+  assert.doesNotMatch(sent, /用户类的一条/)
+
+  // 草稿里:模型产出 + 批外两条原样保留
+  const texts = out.draft.map((e) => e.text)
+  assert.ok(texts.includes('事实类整理后的条目'))
+  assert.ok(texts.includes('规则类的一条'), '批外条目要原样留在草稿里')
+  assert.ok(texts.includes('用户类的一条'))
+  assert.ok(!texts.includes('事实类的一条'), '批内的条目模型没保留,才是真删')
+  // 批内的那条被换掉,算删除是对的;批外的两条绝不能出现在「将被删除」里
+  const removedTexts = out.meta.diff.removedEntries.map((r) => r.text)
+  assert.ok(!removedTexts.includes('规则类的一条'), '批外条目不能算进「将被删除」')
+  assert.ok(!removedTexts.includes('用户类的一条'), '批外条目不能算进「将被删除」')
+  assert.deepEqual(removedTexts, ['事实类的一条'], '只有批内那条算被换掉')
+})
+
+test('/organize/apply 分批保存不会碰批外分类', async () => {
+  const { routes } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    llm: fakeModel('[{"category":"fact","text":"事实类整理后的条目"}]'),
+  })
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+    { text: '用户类的一条', category: 'user' },
+  ])
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '一条流水', category: 'fact' }] },
+  })
+  const draft = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['fact'] },
+    })).text,
+  )
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: {
+      entries: draft.draft,
+      includedOrganizedKeys: draft.meta.includedOrganizedKeys,
+      includedRawKeys: draft.meta.includedRawKeys,
+      scopeCategories: ['fact'],
+    },
+  })
+  assert.equal(out.status, 200)
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  const texts = after.map((r) => r.text)
+  assert.ok(texts.includes('规则类的一条'), '批外分类必须原封不动')
+  assert.ok(texts.includes('用户类的一条'), '批外分类必须原封不动')
+  assert.ok(texts.includes('事实类整理后的条目'), '批内被替换')
+  assert.ok(!texts.includes('事实类的一条'), '批内旧的被模型换掉了')
+})
+
+test('/organize/apply 只给 scopeCategories、不给 key 列表也保得住批外条目', async () => {
+  // 兜底:前端漏传 includedOrganizedKeys 时,scopeCategories 是最后一道保护。
+  // 少了它,「整理 fact 类」会顺手删光 rule/user。
+  const { routes } = await boot({ selection: { provider: 'p', model: 'm' } })
+  await seedOrganized(routes, [
+    { text: '事实类的一条', category: 'fact' },
+    { text: '规则类的一条', category: 'rule' },
+    { text: '用户类的一条', category: 'user' },
+  ])
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '只留下这条事实', category: 'fact' }], scopeCategories: ['fact'] },
+  })
+  assert.equal(out.status, 200)
+
+  const after = JSON.parse((await call(routes, '/dsh-global-memory-api/list?scope=organized')).text).rows
+  const texts = after.map((r) => r.text)
+  assert.ok(texts.includes('规则类的一条'), '没给 key 列表也必须保住批外条目')
+  assert.ok(texts.includes('用户类的一条'))
+  assert.ok(texts.includes('只留下这条事实'))
+  assert.ok(!texts.includes('事实类的一条'), '批内的还是按草稿替换')
+})
+
+test('/organize/draft 选了没有条目的分类时给 nothing-to-organize', async () => {
+  const { routes } = await boot({ selection: { provider: 'p', model: 'm' }, llm: fakeModel('[]') })
+  await seedOrganized(routes, [{ text: '只有事实类', category: 'fact' }])
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['meme'], includeRaw: false },
+    })).text,
+  )
+  assert.equal(out.ok, false)
+  assert.equal(out.error, 'nothing-to-organize')
+})
+
+test('/organize/draft 分批时 includeRaw:false 不带流水进提示词', async () => {
+  const { routes, llmCalls } = await boot({
+    selection: { provider: 'p', model: 'm' },
+    llm: fakeModel('[{"category":"fact","text":"整理后的"}]'),
+  })
+  await seedOrganized(routes, [{ text: '事实类的一条', category: 'fact' }])
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '这批不该带的流水', category: 'fact' }] },
+  })
+
+  const out = JSON.parse(
+    (await call(routes, '/dsh-global-memory-api/organize/draft', {
+      method: 'POST',
+      body: { scopeCategories: ['fact'], includeRaw: false },
+    })).text,
+  )
+  assert.equal(out.ok, true)
+  assert.equal(out.meta.batchRaw, false)
+  assert.doesNotMatch(llmCalls[0].messages[0].content[0].text, /这批不该带的流水/, '后续批不该重复喂流水')
+})
+
 // ---------- 可配置分类 ----------
 
 test('/settings/read 带回分类表', async () => {

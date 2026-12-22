@@ -1350,6 +1350,134 @@ test('选项:AI 整理输入预算可编辑,失焦提交', async () => {
   assert.equal(writes[0].patch.organizeBudgetChars, 30000)
 })
 
+test('AI 整理:勾选分类后请求带 scopeCategories,不勾则整库', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        posts.push(JSON.parse(init.body || '{}'))
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '一条', category: 'fact' }],
+          meta: { diff: { added: 1, removed: 0, kept: 0 }, restoredLocked: 0, restoredUnseen: 0, scopeCategories: ['fact'], outOfScope: 2 },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  // 先不勾,点生成 → 请求里不该有 scopeCategories(整库)
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].scopeCategories, undefined, '没勾分类就是整库整理')
+
+  // 放弃草稿回到 idle,勾上「事实」再生成
+  let tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '放弃草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  // 只认分批那一组复选框(选项块里另有一组「整类不注入」的)
+  const boxes = find(tree, (n) => n.type === 'input' && n.props.type === 'checkbox' && n.props['data-batch'])
+  assert.ok(boxes.length > 0, '分批选择器要有分类复选框')
+  boxes[0].props.onChange({ target: { checked: true } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(posts.length, 2)
+  assert.ok(Array.isArray(posts[1].scopeCategories), '勾了分类就要带 scopeCategories')
+  assert.equal(posts[1].scopeCategories.length, 1)
+  assert.equal(posts[1].scopeCategories[0], boxes[0].props['data-batch'], '带的要正是勾的那个分类')
+})
+
+test('AI 整理:分批草稿显示「这批只整理哪些分类」', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '一条', category: 'fact' }],
+          meta: {
+            diff: { added: 1, removed: 0, kept: 0 },
+            restoredLocked: 0,
+            restoredUnseen: 2,
+            scopeCategories: ['fact'],
+            outOfScope: 2,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('这批只整理'), '要说明这批的范围:' + text)
+  assert.ok(text.includes('其余 2 条原样没动'), '要说清批外没被碰')
+})
+
+test('AI 整理:分批草稿保存时把 scopeCategories 带回 apply', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '一条', category: 'fact' }],
+          meta: {
+            diff: { added: 1, removed: 0, kept: 0 },
+            restoredLocked: 0,
+            restoredUnseen: 0,
+            scopeCategories: ['fact', 'rule'],
+            includedOrganizedKeys: ['id:a'],
+            includedRawKeys: [],
+          },
+        })
+      }
+      if (url.includes('/organize/apply')) {
+        posts.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, written: 1, generationId: 'gen-1' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  await buttonByText(React.render(section.Component({ close() {} })), '确认并保存').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+
+  assert.equal(posts.length, 1)
+  assert.deepEqual(posts[0].scopeCategories, ['fact', 'rule'], '分批范围要带回保存接口当兜底')
+})
+
 // ---------- 回退界面 ----------
 
 test('回退:列出快照,点回退会二次确认后调 rollback', async () => {

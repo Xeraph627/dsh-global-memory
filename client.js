@@ -411,6 +411,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.locked': '另有 {n} 条锁定条目已自动保留',
         'org.unseen': '另有 {n} 条没送进模型的条目已自动原样保留',
         'org.truncated': '本次超出输入预算（{budget} 字）：有 {organized} 条正式条目、{raw} 条流水没送进模型。没送进的正式条目已原样保留、不会被删，没送进的流水会留在待整理区；想一次整理更多，可在「选项」里调大整理输入预算。',
+        'org.batchLabel': '分批整理',
+        'org.batchAll': '不勾 = 整库一起整理',
+        'org.batchPicked': '已选 {n} 类，只整理这些',
+        'org.batchHint': '没勾的分类这次一律原样保留，不会被删也不会被改。库很大、一次装不下时，分几次把各分类整理干净。',
+        'org.batchScope': '这批只整理 {cats}；其余 {n} 条原样没动。',
         'org.drop': '删掉这条',
         'org.apply': '确认并保存',
         'org.applying': '保存中…',
@@ -621,6 +626,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.locked': '{n} locked entries kept automatically',
         'org.unseen': '{n} entries not sent to the model were kept as-is',
         'org.truncated': 'Over the input budget ({budget} chars): {organized} organized entries and {raw} pending entries were not sent to the model. Those entries were kept untouched — none were deleted; skipped pending entries stay in the pending tab. Raise the organize input budget in Options to fit more in one run.',
+        'org.batchLabel': 'Organize in batches',
+        'org.batchAll': 'Nothing selected = whole library',
+        'org.batchPicked': '{n} categories selected — only these are organized',
+        'org.batchHint': 'Unselected categories stay exactly as they are — nothing in them is deleted or rewritten. Use this when the library is too big for one run.',
+        'org.batchScope': 'This batch only covers {cats}; the other {n} entries were left untouched.',
         'org.drop': 'Remove',
         'org.apply': 'Save draft',
         'org.applying': 'Saving…',
@@ -1110,13 +1120,29 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [meta, setMeta] = React.useState(null)
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
+      // 分批整理:勾选的分类。空 = 不分批(整库)。
+      // 记忆库大到一次装不进预算时,这是唯一能真整理完的办法 ——
+      // 一次只碰一类,其余原样留在库里。
+      const [batchCategories, setBatchCategories] = React.useState([])
+
+      const toggleBatch = (name) => {
+        setBatchCategories((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]))
+      }
 
       const generate = async () => {
         if (busy) return
         setBusy(true)
         setErr('')
         try {
-          const out = await api('/organize/draft', {})
+          // 勾了分类就只整理这几类;一个都没勾就整库整理(旧行为)。
+          // 带流水只在「不分批」或「第一批」时 —— 流水没有可靠的分类归属,
+          // 每批都喂一遍只会让模型反复加工同一批素材。
+          const payload = {}
+          if (batchCategories.length > 0) {
+            payload.scopeCategories = batchCategories
+            payload.includeRaw = true
+          }
+          const out = await api('/organize/draft', payload)
           if (out && out.ok) {
             const draft = Array.isArray(out.draft) ? out.draft : []
             // 把逐条变化标记合并进草稿:宿主按草稿顺序给了 entries,
@@ -1188,6 +1214,9 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           const payload = { entries }
           if (meta && Array.isArray(meta.includedOrganizedKeys)) payload.includedOrganizedKeys = meta.includedOrganizedKeys
           if (meta && Array.isArray(meta.includedRawKeys)) payload.includedRawKeys = meta.includedRawKeys
+          // 分批时把本批分类一起带回去:服务端据此兜住批外条目,
+          // 即使上面那两个 key 列表丢了也不会把别的类删光。
+          if (meta && Array.isArray(meta.scopeCategories)) payload.scopeCategories = meta.scopeCategories
           const out = await api('/organize/apply', payload)
           if (out && out.ok) {
             setPhase('done')
@@ -1233,6 +1262,50 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
       children.push(React.createElement('div', { className: 'gm-hint', key: 'desc' }, t('org.desc')))
 
+      // 分批选择器:只在还没生成草稿时出现。生成之后再改分类没有意义 ——
+      // 草稿已经按当时的选择产出了,改勾选只会让人以为草稿跟着变。
+      if (phase === 'idle') {
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-optblock', key: 'batch' },
+            React.createElement(
+              'div',
+              { className: 'gm-row' },
+              React.createElement('span', { className: 'gm-optlabel' }, t('org.batchLabel')),
+              React.createElement(
+                'span',
+                { className: 'gm-hint' },
+                batchCategories.length === 0 ? t('org.batchAll') : t('org.batchPicked', { n: batchCategories.length }),
+              ),
+            ),
+            React.createElement(
+              'div',
+              { className: 'gm-choices' },
+              activeCategories.map((c) =>
+                React.createElement(
+                  'label',
+                  { className: 'gm-choice' + (batchCategories.includes(c.name) ? ' on' : ''), key: c.name },
+                  React.createElement('input', {
+                    type: 'checkbox',
+                    // 标记一下:选项块里也有一组分类复选框(整类不注入),
+                    // 不加标记的话测试和调试都分不清点的是哪一组。
+                    'data-batch': c.name,
+                    checked: batchCategories.includes(c.name),
+                    disabled: busy,
+                    onChange: () => toggleBatch(c.name),
+                  }),
+                  React.createElement('span', null, categoryLabel(c, t)),
+                ),
+              ),
+            ),
+            batchCategories.length > 0
+              ? React.createElement('div', { className: 'gm-hint' }, t('org.batchHint'))
+              : null,
+          ),
+        )
+      }
+
       if (phase === 'review') {
         if (meta) {
           const bits = []
@@ -1252,6 +1325,20 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           if (meta.restoredUnseen > 0) bits.push(t('org.unseen', { n: meta.restoredUnseen }))
           if (bits.length > 0) {
             children.push(React.createElement('div', { className: 'gm-hint', key: 'meta' }, bits.join(' · ')))
+          }
+          // 分批时明说「这批只管这些分类,其余没碰」—— 不然整理完一看
+          // 库里还有一堆旧条目,会以为是整理失败。
+          if (Array.isArray(meta.scopeCategories) && meta.scopeCategories.length > 0) {
+            children.push(
+              React.createElement(
+                'div',
+                { className: 'gm-hint', key: 'batchScope' },
+                t('org.batchScope', {
+                  cats: meta.scopeCategories.map((n) => categoryLabel(resolveCategory(n), t)).join('、'),
+                  n: meta.outOfScope || 0,
+                }),
+              ),
+            )
           }
           // 预算不够、有东西没送进模型时必须让用户看见。模型只能整理它看到的;
           // 悄悄少给一截,用户就会以为这份草稿是「全量整理」的结果。

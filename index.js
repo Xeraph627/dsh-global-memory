@@ -790,13 +790,32 @@ export function apply(ctx, config) {
       return { ok: false, error: 'nothing-to-organize', message: '没有待整理的流水条目' }
     }
 
+    // ---- 分批:本批只整理选定分类,其余条目原样不动 ----
+    //
+    // 记忆库大到一次装不进预算时,靠「调大预算」是死路(模型上下文有限)。
+    // 分批是唯一能真的把上千条整理完的办法:一次只碰一类,剩下的原样留在
+    // 库里。实现上不另开一套通路 —— 没参与本批的条目走 `reapplyUnseen`
+    // 那套「没送进模型就原样保留」的机制,和预算截断共用同一条保证。
+    const scope = normalizeOrganizeScope(options.scopeCategories, cfg.categories)
+    const inScope = (entry) => scope === null || scope.has(safeCategory(entry?.category, cfg.categories))
+
+    // 本批要处理的正式条目。不在本批的一律不进提示词,后面也一律原样保留。
+    const currentInScope = current.filter(inScope)
+    // 流水没有可靠的分类归属(模型写进来时可能就归到了兜底),所以分批时
+    // 只在第一批里带上流水,避免每批都重复喂同一批流水。
+    const takeRaw = options.includeRaw !== false
+    const rawForPrompt = takeRaw ? raw : []
+    if (currentInScope.length === 0 && rawForPrompt.length === 0) {
+      return { ok: false, error: 'nothing-to-organize', message: '这批分类下没有可整理的条目' }
+    }
+
     const budgetChars = Math.max(
       1000,
       Math.min(200000, Number(options.budgetChars !== undefined ? options.budgetChars : cfg.organizeBudgetChars) || ORGANIZE_INPUT_BUDGET),
     )
     const input = buildOrganizeInput({
-      organized: current,
-      raw,
+      organized: currentInScope,
+      raw: rawForPrompt,
       instruction: options.instruction,
       budgetChars,
       categories: cfg.categories,
@@ -841,8 +860,10 @@ export function apply(ctx, config) {
       }
     }
 
-    // 这次根本没送进模型的正式条目(预算截断掉的)一律原样保留 ——
-    // 模型没见过它们,不能因为草稿里没有就当被删。
+    // 这次根本没送进模型的正式条目一律原样保留 —— 模型没见过它们,
+    // 不能因为草稿里没有就当被删。两种来源合在一起算:
+    //   1. 不在本批分类里的(分批整理时的大多数)
+    //   2. 在本批但被预算截断掉的
     const seenOrganized = new Set(input.includedOrganizedKeys)
     const unseen = current.filter((entry) => !seenOrganized.has(organizeEntryKey(entry)))
     const unseenKept = reapplyUnseen(parsed.entries, unseen, cfg.categories)
@@ -850,6 +871,9 @@ export function apply(ctx, config) {
     // 用户亲手锁定的条目也一律补回来 —— 整理了也不能动它们。
     const locked = reapplyLocked(unseenKept.entries, current, cfg.categories)
     const draft = sortByCategory(locked.entries, cfg.categories)
+
+    // 分批时把「本批之外还有多少条没碰」如实报出来,别让人以为整理完了全库。
+    const outOfScope = current.length - currentInScope.length
 
     return {
       ok: true,
@@ -868,11 +892,39 @@ export function apply(ctx, config) {
         droppedRaw: input.droppedRaw,
         rawCount: raw.length,
         budgetChars,
+        // 分批信息:本批整理哪些分类、批外还有多少条没碰、这批带不带流水
+        scopeCategories: scope === null ? null : [...scope],
+        outOfScope,
+        batchRaw: takeRaw,
         provider: route.provider,
         model: route.model,
         source: route.source,
       },
     }
+  }
+
+  /**
+   * 归一化「这批整理哪些分类」。
+   *
+   * - 不传 / 传空数组 / 传非数组 → `null`,意思是「不分批,整库都整理」(旧行为)。
+   * - 传了合法分类名 → 返回这些分类的 Set,只有它们参与本批。
+   *
+   * 为什么空数组当「不分批」而不是「什么都不整理」:前端默认就是不分批,
+   * 一个空数组更可能是「没选」而不是「选了个空集」。真要做空集,
+   * 调用方应该干脆不要调这个接口。
+   *
+   * @param {unknown} value 调用方给的值
+   * @param {Array<{ name: string, label: string }>} categories 当前分类表
+   * @returns {Set<string>|null} 本批分类集合;null = 不分批
+   */
+  function normalizeOrganizeScope(value, categories) {
+    if (!Array.isArray(value) || value.length === 0) return null
+    const out = new Set()
+    for (const item of value) {
+      if (typeof item !== 'string') continue
+      out.add(safeCategory(item, categories))
+    }
+    return out.size === 0 ? null : out
   }
 
   /**
@@ -1073,6 +1125,10 @@ export function apply(ctx, config) {
             model: typeof body?.model === 'string' ? body.model : undefined,
             instruction: typeof body?.instruction === 'string' ? body.instruction : undefined,
             budgetChars: typeof body?.budgetChars === 'number' ? body.budgetChars : undefined,
+            // 分批:只整理这几类。不传 = 整库(旧行为)。
+            scopeCategories: Array.isArray(body?.scopeCategories) ? body.scopeCategories : undefined,
+            // 分批时默认第一批带流水、后续批不带(流水没有可靠分类归属)
+            includeRaw: body?.includeRaw !== false,
           })
           if (!out.ok) {
             // nothing-to-organize 是「没什么可整理」,不是错误,用 200 让界面说人话
@@ -1108,11 +1164,25 @@ export function apply(ctx, config) {
           // 前端把当时的「已送达 key」带回来;没带(旧前端/直接调接口)就不做这层。
           // 两层都做是故意的:draft 里已补过,但用户可能对着草稿删改过,
           // 或者这份草稿放了很久才点保存,以保存这一刻的正式条目为准。
+          //
+          // 分批时还有第三个来源:`scopeCategories`。批外的条目本来就不该
+          // 被这次保存碰到,所以即使前端漏传了 key,也按分类兜住它们 ——
+          // 少一层保护就等于「整理 A 类顺手删光 B 类」,那是灾难。
           let forLock = cleaned
           let restoredUnseen = 0
+          const preserve = new Set()
           if (Array.isArray(body?.includedOrganizedKeys)) {
             const seen = new Set(body.includedOrganizedKeys)
-            const unseen = current.filter((entry) => !seen.has(organizeEntryKey(entry)))
+            for (const entry of current) if (!seen.has(organizeEntryKey(entry))) preserve.add(organizeEntryKey(entry))
+          }
+          const applyScope = normalizeOrganizeScope(body?.scopeCategories, cfg.categories)
+          if (applyScope !== null) {
+            for (const entry of current) {
+              if (!applyScope.has(safeCategory(entry?.category, cfg.categories))) preserve.add(organizeEntryKey(entry))
+            }
+          }
+          if (preserve.size > 0) {
+            const unseen = current.filter((entry) => preserve.has(organizeEntryKey(entry)))
             const unseenKept = reapplyUnseen(cleaned, unseen, cfg.categories)
             forLock = unseenKept.entries
             restoredUnseen = unseenKept.restored
