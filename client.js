@@ -1,9 +1,11 @@
 /**
  * DSH 长期记忆插件 —— Web 客户端 bundle。
  *
- * 两件东西:
+ * 四件东西:
  *   1. 每条回复下方多一个「记住」按钮(conversation.chat.assistant-actions 插槽)
- *   2. 设置里多一页「Agent 记忆」(settings.section 插槽)
+ *   2. 设置里多一页「全局记忆」(settings.section 插槽)
+ *   3. 侧边栏入口 + 主面板页(sidebar.panellist / main 插槽)
+ *   4. 插件页「设置」标签页里的配置与导入导出(plugins.bundle.config 插槽)
  *
  * 三个必须照抄的宿主约束(踩过,别再试):
  *   - 整个文件包一层 IIFE。宿主把多个插件的源码拼进同一个 <script>,
@@ -71,6 +73,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
     const React = require('react')
     const NS = 'global-memory'
+    /** 包名。插件页的配置槽按包名认领,和 load 的 id、宿主行模块名一致。 */
+    const PACKAGE_NAME = '@xeraph627/dsh-global-memory'
 
     /** 接口前缀,必须和宿主 index.js 里的 API_BASE 一致。 */
     const API_BASE = '/dsh-global-memory-api'
@@ -256,6 +260,15 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-page .gm-search{flex:1 1 320px}',
       // 选项界面
       '.gm-opt{display:flex;flex-direction:column;gap:10px}',
+      // 插件页「设置」标签页里的配置区:复用面板的排版,再按组画成卡片
+      '.gm-cfg{display:flex;flex-direction:column;gap:14px}',
+      '.gm-cfghead{display:flex;flex-direction:column;gap:4px}',
+      '.gm-cfgtitle{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-optgroup{border:1px solid var(--dsw-alias-border-l1);border-radius:10px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;background:var(--dsw-alias-bg-layer-1)}',
+      '.gm-optgrouphead{display:flex;flex-direction:column;gap:2px}',
+      '.gm-optgrouptitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
+      '.gm-optgroupbody{display:flex;flex-direction:column;gap:10px}',
+      '.gm-orgblock{display:flex;flex-direction:column;gap:8px}',
       '.gm-optitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-optrow{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.6}',
       '.gm-optrow input[type=checkbox]{margin-top:3px;flex:none}',
@@ -299,13 +312,23 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-catrow>.gm-btn{flex:none}',
     ]
 
-    /** 注入一次样式表,带标记避免重复。 */
+    /**
+     * 注入一次样式表,带标记避免重复。
+     *
+     * 热重载(停用再启用插件)时旧 <style> 还在 DOM 里:如果它还是旧内容就
+     * 就地更新,否则新加的规则永远进不了页面。内容一样则原样不动。
+     */
     const ensureCss = () => {
       if (typeof document === 'undefined') return
-      if (document.querySelector('style[data-plugin-css="dsh-global-memory"]')) return
+      const text = CSS.join('\n')
+      const existing = document.querySelector('style[data-plugin-css="dsh-global-memory"]')
+      if (existing) {
+        if (existing.textContent !== text) existing.textContent = text
+        return
+      }
       const el = document.createElement('style')
       el.setAttribute('data-plugin-css', 'dsh-global-memory')
-      el.textContent = CSS.join('\n')
+      el.textContent = text
       document.head.appendChild(el)
     }
 
@@ -345,7 +368,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'action.failed': '没记住',
         'action.title': '把这条回复收进长期记忆',
 
-        'panel.title': 'Agent 记忆',
+        'panel.title': '全局记忆',
         'panel.subtitle': '模型能查、你也能查。只有「正式条目」会进系统提示;待整理区等你确认。',
         'panel.tab.organized': '正式条目',
         'panel.tab.raw': '待整理',
@@ -496,6 +519,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
         'opt.title': '选项',
         'opt.desc': '这些开关只影响本插件的行为,改完立即生效(标注了「下个会话」的除外)。',
+        'cfg.title': '配置',
+        'cfg.desc': '改完立即生效,标注了「下个会话」的除外。查看和管理记忆条目请到左侧栏的「全局记忆」。',
+        'cfg.backupTitle': '导入与导出',
+        'cfg.backupDesc': '把记忆导出成 JSON 备份,或者从别的记忆插件导入。',
+        'opt.group.write': '记录',
+        'opt.group.writeDesc': '决定谁可以写入记忆,以及模型一回合最多写几条。',
+        'opt.group.inject': '首轮注入',
+        'opt.group.injectDesc': '新会话开头把正式记忆带进系统提示,受字数预算限制。',
+        'opt.group.recall': '自动召回',
+        'opt.group.recallDesc': '每轮开始时按你这句话检索,把相关的正式条目补进上下文。',
+        'opt.group.organize': '整理与分类',
+        'opt.group.organizeDesc': 'AI 整理用哪个模型、整理后流水去哪,以及记忆分类表。',
         'opt.autoMemory': '让模型自己判断该记什么',
         'opt.autoMemoryHint': '开着时模型可以主动调用记忆工具写入「待整理」。关着时只有你点「记住」才会写入。',
         'opt.hintEnabled': '中途写入时提醒模型',
@@ -517,6 +552,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           '勾上的分类不会在会话开头进系统提示,省上下文。只影响自动注入,这些条目照样能被检索到。',
         'opt.injectBudgetChars': '注入系统的记忆字数上限',
         'opt.injectBudgetCharsHint': '超出部分按分类整块裁掉。调大会多占上下文。',
+        'opt.completePromptInject': '聊天模式这类完整提示词预设里也注入记忆',
+        'opt.completePromptInjectHint': '聊天模式、极简模式只保留自己的整段系统提示词,系统提示段塞不进去;开着时改在会话第一步把首轮记忆作为一条上下文消息放进去。关掉后这类预设不注入记忆。',
         'opt.maxWritesPerTurn': '每回合最多写入条数',
         'opt.maxWritesPerTurnHint': '防止模型一次刷太多。',
         'opt.categories': '记忆分类',
@@ -570,7 +607,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'action.failed': 'Failed',
         'action.title': 'Save this reply to long-term memory',
 
-        'panel.title': 'Agent memory',
+        'panel.title': 'Global Memory',
         'panel.subtitle': 'Searchable by the model and by you. Only organized entries are injected.',
         'panel.tab.organized': 'Organized',
         'panel.tab.raw': 'Pending',
@@ -722,6 +759,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
 
         'opt.title': 'Options',
         'opt.desc': 'These only affect this plugin. Changes apply immediately unless marked "next session".',
+        'cfg.title': 'Configuration',
+        'cfg.desc': 'Changes apply immediately unless marked "next session". To browse and manage entries, open Global Memory from the sidebar.',
+        'cfg.backupTitle': 'Import & export',
+        'cfg.backupDesc': 'Export memories as a JSON backup, or import them from another memory plugin.',
+        'opt.group.write': 'Recording',
+        'opt.group.writeDesc': 'Who may write memories, and how many the model can write in one turn.',
+        'opt.group.inject': 'First-turn injection',
+        'opt.group.injectDesc': 'Brings organized memories into the system prompt at the start of a session, within the character budget.',
+        'opt.group.recall': 'Auto recall',
+        'opt.group.recallDesc': 'Searches the library with what you just said each turn and adds related organized entries to the context.',
+        'opt.group.organize': 'Organizing & categories',
+        'opt.group.organizeDesc': 'Which model runs AI organize, where pending entries go afterwards, and the category table.',
         'opt.autoMemory': 'Let the model decide what to remember',
         'opt.autoMemoryHint': 'When on, the model may call the memory tools on its own. When off, only your "Remember" click writes anything.',
         'opt.hintEnabled': 'Nudge the model after mid-session writes',
@@ -744,6 +793,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           'Checked categories stay out of the system prompt on new sessions, saving context. Only affects automatic injection; they remain searchable.',
         'opt.injectBudgetChars': 'Memory characters injected into the system prompt',
         'opt.injectBudgetCharsHint': 'Overflow is trimmed by whole category. Larger values cost more context.',
+        'opt.completePromptInject': 'Inject memories in complete-prompt presets such as Chat',
+        'opt.completePromptInjectHint': 'Chat and Minimal keep their own whole system prompt, so a system section cannot be added; when on, the first-turn memories are delivered as one context message on the first step instead. When off, those presets get no memory injection.',
         'opt.maxWritesPerTurn': 'Max writes per turn',
         'opt.maxWritesPerTurnHint': 'Keeps the model from flooding the store in one turn.',
         'opt.rawDisposition': 'Where organized raw entries go',
@@ -1990,7 +2041,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
     }
 
     /**
-     * 侧边栏「Agent 记忆」的主面板页。
+     * 侧边栏「全局记忆」的主面板页。
      *
      * 和设置页里那块用的是同一个 `MemoryPanel`,区别只在外层容器:
      * 这里占满中间整列,记忆多的时候比悬浮设置弹窗舒服得多。
@@ -2032,7 +2083,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
      * @param {{ t: Function }} props 文案
      * @returns {object} 选项块
      */
-    const OptionsBlock = ({ t, onEditable }) => {
+    const OptionsBlock = ({ t, onEditable, showHeading = true }) => {
       const [state, setState] = React.useState(null)
       const [err, setErr] = React.useState('')
       const [busy, setBusy] = React.useState(false)
@@ -2442,46 +2493,78 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         ),
       )
 
+      /** 一组配置:标题 + 一句说明 + 若干行。 */
+      const group = (key, title, desc, children) =>
+        React.createElement(
+          'div',
+          { className: 'gm-optgroup', key },
+          React.createElement(
+            'div',
+            { className: 'gm-optgrouphead' },
+            React.createElement('div', { className: 'gm-optgrouptitle' }, title),
+            React.createElement('div', { className: 'gm-hint' }, desc),
+          ),
+          React.createElement('div', { className: 'gm-optgroupbody' }, ...children.flat(Infinity).filter(Boolean)),
+        )
+
       return React.createElement(
         'div',
         { className: 'gm-opt' },
-        React.createElement('div', { className: 'gm-optitle' }, t('opt.title')),
-        React.createElement('div', { className: 'gm-hint' }, t('opt.desc')),
+        showHeading
+          ? React.createElement(
+              React.Fragment,
+              null,
+              React.createElement('div', { className: 'gm-optitle' }, t('opt.title')),
+              React.createElement('div', { className: 'gm-hint' }, t('opt.desc')),
+            )
+          : null,
 
-        toggle('autoMemory', t('opt.autoMemory'), t('opt.autoMemoryHint')),
-        toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
-        toggle('autoRecall', t('opt.autoRecall'), t('opt.autoRecallHint')),
-        // 召回的三个旋钮只在开关打开时才有意义,关着时藏起来省得干扰视线。
-        ed.autoRecall === true
-          ? number('recallMaxResults', t('opt.recallMaxResults'), t('opt.recallMaxResultsHint'), 1, 10)
-          : null,
-        ed.autoRecall === true
-          ? number('recallMinScore', t('opt.recallMinScore'), t('opt.recallMinScoreHint'), 0, 1, 0.05)
-          : null,
-        ed.autoRecall === true
-          ? number('recallMinPromptChars', t('opt.recallMinPromptChars'), t('opt.recallMinPromptCharsHint'), 0, 200)
-          : null,
-        number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
-        React.createElement(NoInjectCategoriesEditor, {
-          t,
-          rows: state.categories || normalizeCategories(null),
-          selected: ed.noInjectCategories || [],
-          busy,
-          onSave: (next) => writePatch({ noInjectCategories: next }),
-        }),
-        toggle('recallIgnoredEntries', t('opt.recallIgnoredEntries'), t('opt.recallIgnoredEntriesHint')),
-        number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
-        React.createElement(CategoriesEditor, {
-          t,
-          rows: state.categories || normalizeCategories(null),
-          busy,
-          onSave: (next) => writePatch({ categories: next }),
-        }),
-        toggle('allowNewCategories', t('opt.allowNewCategories'), t('opt.allowNewCategoriesHint')),
-        dispositionBlock,
-        batchRawBlock,
-        modelPicker(),
-        number('organizeBudgetChars', t('opt.organizeBudgetChars'), t('opt.organizeBudgetCharsHint'), 1000, 200000),
+        group('write', t('opt.group.write'), t('opt.group.writeDesc'), [
+          toggle('autoMemory', t('opt.autoMemory'), t('opt.autoMemoryHint')),
+          toggle('hintEnabled', t('opt.hintEnabled'), t('opt.hintEnabledHint')),
+          number('maxWritesPerTurn', t('opt.maxWritesPerTurn'), t('opt.maxWritesPerTurnHint'), 1, 20),
+        ]),
+
+        group('inject', t('opt.group.inject'), t('opt.group.injectDesc'), [
+          number('injectBudgetChars', t('opt.injectBudgetChars'), t('opt.injectBudgetCharsHint'), 200, 20000),
+          toggle('completePromptInject', t('opt.completePromptInject'), t('opt.completePromptInjectHint')),
+          React.createElement(NoInjectCategoriesEditor, {
+            t,
+            rows: state.categories || normalizeCategories(null),
+            selected: ed.noInjectCategories || [],
+            busy,
+            onSave: (next) => writePatch({ noInjectCategories: next }),
+          }),
+        ]),
+
+        group('recall', t('opt.group.recall'), t('opt.group.recallDesc'), [
+          toggle('autoRecall', t('opt.autoRecall'), t('opt.autoRecallHint')),
+          // 召回的三个旋钮只在开关打开时才有意义,关着时藏起来省得干扰视线。
+          ed.autoRecall === true
+            ? number('recallMaxResults', t('opt.recallMaxResults'), t('opt.recallMaxResultsHint'), 1, 10)
+            : null,
+          ed.autoRecall === true
+            ? number('recallMinScore', t('opt.recallMinScore'), t('opt.recallMinScoreHint'), 0, 1, 0.05)
+            : null,
+          ed.autoRecall === true
+            ? number('recallMinPromptChars', t('opt.recallMinPromptChars'), t('opt.recallMinPromptCharsHint'), 0, 200)
+            : null,
+          toggle('recallIgnoredEntries', t('opt.recallIgnoredEntries'), t('opt.recallIgnoredEntriesHint')),
+        ]),
+
+        group('organize', t('opt.group.organize'), t('opt.group.organizeDesc'), [
+          modelPicker(),
+          number('organizeBudgetChars', t('opt.organizeBudgetChars'), t('opt.organizeBudgetCharsHint'), 1000, 200000),
+          dispositionBlock,
+          batchRawBlock,
+          React.createElement(CategoriesEditor, {
+            t,
+            rows: state.categories || normalizeCategories(null),
+            busy,
+            onSave: (next) => writePatch({ categories: next }),
+          }),
+          toggle('allowNewCategories', t('opt.allowNewCategories'), t('opt.allowNewCategoriesHint')),
+        ]),
 
         err ? React.createElement('div', { className: 'gm-err' }, err) : null,
         note ? React.createElement('div', { className: 'gm-ok' }, note) : null,
@@ -2501,6 +2584,38 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             { className: 'gm-hint' },
             String(locked.configKey || 'allowLanAccess') + ' = ' + String(locked.allowLanAccess === true),
           ),
+        ),
+      )
+    }
+
+    /**
+     * 插件页「设置」标签页里的配置区(plugins.bundle.config)。
+     *
+     * 只放真正的配置项和导入导出;浏览、编辑、AI 整理、回退这些管理动作
+     * 仍在左侧栏的「全局记忆」整页里。两边共用同一套接口和组件,状态天然一致。
+     */
+    const PluginConfigSection = ({ t }) => {
+      const text = t
+      return React.createElement(
+        'div',
+        { className: 'gm-cfg', 'data-dsh-global-memory-config': '' },
+        React.createElement(
+          'div',
+          { className: 'gm-cfghead' },
+          React.createElement('div', { className: 'gm-cfgtitle' }, text('cfg.title')),
+          React.createElement('div', { className: 'gm-hint' }, text('cfg.desc')),
+        ),
+        React.createElement(OptionsBlock, { t: text, showHeading: false }),
+        React.createElement(
+          'div',
+          { className: 'gm-optgroup' },
+          React.createElement(
+            'div',
+            { className: 'gm-optgrouphead' },
+            React.createElement('div', { className: 'gm-optgrouptitle' }, text('cfg.backupTitle')),
+            React.createElement('div', { className: 'gm-hint' }, text('cfg.backupDesc')),
+          ),
+          React.createElement('div', { className: 'gm-optgroupbody' }, React.createElement(ImportBlock, { t: text }), React.createElement(ExportBlock, { t: text })),
         ),
       )
     }
@@ -2744,7 +2859,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         }
       }, [])
 
-      // 自己也要拉一次分类表:用户可能直接进「Agent 记忆」而不经过选项界面,
+      // 自己也要拉一次分类表:用户可能直接进「全局记忆」而不经过选项界面,
       // 那就永远拿不到宿主的分类表,只能一直用内置兜底。
       React.useEffect(() => {
         let alive = true
@@ -3016,7 +3131,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           ),
         )
 
-        // 2) 「Agent 记忆」设置页。order 24 夹在 agent-persona(22)和 memes(25)之间。
+        // 2) 「全局记忆」设置页。order 24 夹在 agent-persona(22)和 memes(25)之间。
         //    label 传 thunk:宿主每次投影都重读,切语言自动跟随,不必重新注册。
         ctx.slots.inject('settings.section', () =>
           ctx.slots.register(
@@ -3045,6 +3160,16 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           ctx.slots.register(
             { name: 'main', key: MEMORY_PANEL_ID },
             () => React.createElement(MemoryPage, { t }),
+          ),
+        )
+
+        // 4) 插件页「设置」标签页里的配置区。key 是包名:宿主按这个 key 把
+        //    组件挂到对应插件的页面里,位置在组件行列表上方。
+        //    旧版 DSH 没有这个槽时 inject 只是不回调,不会影响其他入口。
+        ctx.slots.inject('plugins.bundle.config', () =>
+          ctx.slots.register(
+            { name: 'plugins.bundle.config', key: PACKAGE_NAME },
+            () => React.createElement(PluginConfigSection, { t }),
           ),
         )
       },

@@ -348,6 +348,7 @@ test('Config 默认值:autoMemory 关、hint 关', () => {
   assert.equal(parsed.maxWritesPerTurn, 3)
   assert.equal(parsed.organizedRawDisposition, 'archive', '整理后流水默认归档')
   assert.equal(parsed.allowLanAccess, false)
+  assert.equal(parsed.completePromptInject, true, '完整提示词预设里的首轮记忆兜底默认开')
 })
 
 test('readConfig 能解包 volatile 句柄,不会把 true 读成 false', () => {
@@ -403,6 +404,7 @@ test('可改字段必须标 volatile,否则宿主拒绝写配置', () => {
     ['模型自己判断', 'autoMemory'],
     ['会话中途', 'hintEnabled'],
     ['注入系统提示', 'injectBudgetChars'],
+    ['完整系统提示词', 'completePromptInject'],
     ['每个回合', 'maxWritesPerTurn'],
     ['待整理', 'organizedRawDisposition'],
     ['整理用哪个模型', 'organizeModel'],
@@ -993,4 +995,171 @@ test('运行时改了分类表:已冻结的首轮注入不变,新会话、新提
   const hintText = second.messages[0].content[0].text
   assert.ok(hintText.includes('伙食 ×1'), `新提示要用新展示名: ${hintText}`)
   assert.ok(!hintText.includes('吃的 ×1'), hintText)
+})
+
+// ---------- 完整系统提示词预设(聊天模式、极简模式)的首轮记忆兜底(0.4.0) ----------
+
+/** 一份「完整系统提示词」预设的组装结果:只有人设那一段,带 complete: true。 */
+const completeAssembly = () => ({
+  sections: [
+    { name: 'deployment:persona-prefix', order: 0, text: '该助手为DeepSeek，由深度求索公司创造。', complete: true },
+  ],
+  contexts: [],
+  variables: {},
+})
+
+/** 取「首轮记忆消息兜底」那个 pre-step 监听器(注册在最后)。 */
+const fallbackOf = (h) => listenerOf(h.listeners, 'agent/pre-step').at(-1).handler
+
+/** 跑一次 pre-step 兜底监听器。 */
+const runFallback = (h, session, turn = 1, step = 1) =>
+  fallbackOf(h)(
+    { agent: { session: { id: session } }, turn, step, signal: { aborted: false } },
+    async () => ({ kind: 'enter', messages: [] }),
+  )
+
+test('完整提示词预设:assemble 不追加系统段,首轮记忆改走第一步的上下文消息', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '主人不吃香菜', 'user', { id: 'c1' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = completeAssembly()
+  const out = await asm(assembly, { agent: { session: { id: 'chat-1' } } }, async () => assembly)
+  assert.equal(out.sections.length, 1, 'complete 段存在时不该往系统提示追加记忆段')
+  assert.equal(out.sections[0].complete, true, '原有 complete 段要原样保留')
+
+  const decision = await runFallback(h, 'chat-1')
+  const mine = decision.messages.filter((m) => m.source?.kind === plugin.internals.FIRST_TURN_KIND)
+  assert.equal(mine.length, 1, '应当在会话第一步投递一条首轮记忆消息')
+  assert.ok(mine[0].content[0].text.includes('主人不吃香菜'), '正文里要有记忆')
+  assert.ok(mine[0].content[0].text.includes('以当前对话为准'), '要带冲突时以当前对话为准的告诫')
+})
+
+test('完整提示词预设:首轮记忆消息只投一次,后续步骤和回合不再重复', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '主人爱吃大白饭', 'user', { id: 'c2' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = completeAssembly()
+  await asm(assembly, { agent: { session: { id: 'chat-2' } } }, async () => assembly)
+
+  const first = await runFallback(h, 'chat-2', 1, 1)
+  assert.equal(first.messages.length, 1, '第一步要投递')
+  const again = await runFallback(h, 'chat-2', 1, 2)
+  assert.equal(again.messages.length, 0, '同一回合的第二步不该再投')
+  const nextTurn = await runFallback(h, 'chat-2', 2, 1)
+  assert.equal(nextTurn.messages.length, 0, '下一个回合不该再投首轮记忆')
+})
+
+test('完整提示词预设:关掉 completePromptInject 后不投递消息', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { completePromptInject: false })
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '主人不吃香菜', 'user', { id: 'c3' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = completeAssembly()
+  const out = await asm(assembly, { agent: { session: { id: 'chat-3' } } }, async () => assembly)
+  assert.equal(out.sections.length, 1)
+
+  const decision = await runFallback(h, 'chat-3')
+  assert.equal(decision.messages.length, 0, '开关关掉后不该投递首轮记忆消息')
+})
+
+test('标准模式未受兜底影响:系统段照旧,pre-step 不多投消息', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '项目和 D 盘有关', 'project', { id: 'c4' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const out = await asm(assembly, { agent: { session: { id: 'std-1' } } }, async () => assembly)
+  assert.equal(out.sections.length, 1, '标准模式仍走系统提示段')
+  assert.ok(out.sections[0].text.includes('项目和 D 盘有关'))
+
+  const decision = await runFallback(h, 'std-1')
+  assert.equal(decision.messages.length, 0, '标准模式不该多一条 pre-step 记忆消息')
+})
+
+test('工具不可见(如聊天模式只放行 web 工具)时注入文案不提 memory_search', async () => {
+  const h = makeCtx()
+  // 模拟聊天模式的工具根:只暴露白名单里的工具,memory_search 不在其中
+  h.ctx.tools.getAll = () => []
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '主人不吃香菜', 'user', { id: 'c5' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const injected = await asm(assembly, { agent: { session: { id: 'chat-5' } } }, async () => assembly)
+  assert.ok(injected.sections[0].text.includes('主人不吃香菜'))
+  assert.ok(!injected.sections[0].text.includes('memory_search'), '模型看不到 memory_search 时不该教它去查')
+
+  // 完整提示词预设里的兜底消息同样不提
+  const complete = completeAssembly()
+  await asm(complete, { agent: { session: { id: 'chat-5b' } } }, async () => complete)
+  const decision = await runFallback(h, 'chat-5b')
+  const mine = decision.messages.filter((m) => m.source?.kind === plugin.internals.FIRST_TURN_KIND)
+  assert.equal(mine.length, 1)
+  assert.ok(!mine[0].content[0].text.includes('memory_search'), '兜底消息也不该提不可见的工具')
+  assert.ok(mine[0].content[0].text.includes('主人不吃香菜'))
+})
+
+test('PTC 预设的根只列 run_code,但程序里仍能调 memory_search:保留工具指引', async () => {
+  const h = makeCtx()
+  h.ctx.tools.getAll = () => [{ name: 'run_code' }]
+  h.ctx.tools.getRegistration = (name) => (name === 'memory_search' ? { name: 'memory_search' } : undefined)
+  plugin.apply(h.ctx, {})
+  await new Promise((r) => setImmediate(r))
+  seedOrganized(h, '主人不吃香菜', 'user', { id: 'c6' })
+
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const out = await asm(assembly, { agent: { session: { id: 'ptc-1' } } }, async () => assembly)
+  assert.ok(out.sections[0].text.includes('memory_search'), 'PTC 程序能调到时应保留 memory_search 指引')
+})
+
+test('工具不可见时:增量提示和自动召回文案也不提 memory_search', async () => {
+  const h = makeCtx()
+  h.ctx.tools.getAll = () => []
+  plugin.apply(h.ctx, { hintEnabled: true, autoRecall: true, injectBudgetChars: 120 })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+
+  // 先走一次 assemble,算出首轮注入集合
+  const asm = listenerOf(h.listeners, 'system-prompt/assemble')[0].handler
+  const assembly = { sections: [], contexts: [], variables: {} }
+  const injected = await asm(assembly, { agent: { session: { id: 'recall-session' } } }, async () => assembly)
+  assert.ok(!injected.sections[0].text.includes('memory_search'), '首轮注入段也不该提 memory_search')
+
+  // 自动召回
+  const recallOut = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const recalled = recallOut.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(recalled.length, 1)
+  assert.ok(recalled[0].content[0].text.includes('meme_update'))
+  assert.ok(!recalled[0].content[0].text.includes('memory_search'), '召回文案不该提不可见的工具')
+
+  // 增量提示:先跑一次建立水位,再塞新条目
+  const hint = listenerOf(h.listeners, 'agent/pre-step')[0].handler
+  const runHint = (turn) =>
+    hint(
+      { agent: { session: { id: 'hint-invisible' } }, turn, step: 1, signal: { aborted: false } },
+      async () => ({ kind: 'enter', messages: [] }),
+    )
+  const first = await runHint(1)
+  assert.equal(first.messages.length, 0, '无论库里有什么,第一次运行只建立水位、不提示')
+  const later = Date.now() + 10000
+  seedOrganized(h, '新的一条', 'fact', { id: 'fresh', createdAt: later, updatedAt: later })
+  const second = await runHint(2)
+  assert.equal(second.messages.length, 1)
+  const hintText = second.messages[0].content[0].text
+  assert.ok(!hintText.includes('memory_search'), `增量提示不该提不可见的工具: ${hintText}`)
+  assert.ok(hintText.includes('以当前对话为准'), hintText)
 })

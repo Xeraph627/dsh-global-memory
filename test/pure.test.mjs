@@ -409,3 +409,35 @@ test('condenseForMemory 全是代码时返回空,让调用方拒写', () => {
   const onlyCode = '```py\nprint(1)\n```'
   assert.equal(condenseForMemory(onlyCode).text, '')
 })
+
+// ---------- 模型看不到 memory_search 时的文案(0.4.0,聊天模式等工具白名单预设) ----------
+
+test('renderMemoryBlock 传 memorySearch:false 时省略提示不再提 memory_search', () => {
+  const rows = Array.from({ length: 20 }, (_, i) => ({
+    id: 'long-' + i,
+    category: 'user',
+    text: '这是一条很长的记忆内容需要占满预算'.repeat(3) + i,
+  }))
+  const withTool = renderMemoryBlock(rows, { budgetChars: 200 })
+  assert.ok(withTool.omitted > 0, '前提:预算装不下全部')
+  assert.ok(withTool.text.includes('memory_search'), '默认仍带工具指引')
+
+  const noTool = renderMemoryBlock(rows, { budgetChars: 200, memorySearch: false })
+  assert.equal(noTool.omitted, withTool.omitted, '省略条数不受文案影响')
+  assert.ok(!noTool.text.includes('memory_search'), '不可见时不该提这个工具')
+  assert.ok(noTool.text.includes('条记忆没放进来'), '省略提示本身要保留')
+  assert.ok(noTool.text.includes('这是一条很长的记忆内容'), '正文照常注入')
+})
+
+test('renderHint 传 memorySearch:false 时保留告诫但去掉工具指引', () => {
+  const rows = [{ category: 'user' }, { category: 'project' }]
+  const withTool = renderHint(rows)
+  assert.ok(withTool.includes('memory_search'), '默认仍带工具指引')
+  assert.ok(withTool.includes('以当前对话为准'))
+
+  const noTool = renderHint(rows, { memorySearch: false })
+  assert.ok(!noTool.includes('memory_search'))
+  assert.ok(noTool.includes('2 条'), '条数还在')
+  assert.ok(noTool.includes('关于用户 ×1'), '分类统计还在')
+  assert.ok(noTool.includes('和当前对话冲突时以当前对话为准'), '冲突告诫要保留')
+})

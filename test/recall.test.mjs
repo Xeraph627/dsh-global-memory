@@ -195,3 +195,18 @@ test('renderRecallBlock 没有分类展示名时退化成分类名本身', () =>
   const text = renderRecallBlock([{ text: '一条', category: 'custom' }], { labels: {} })
   assert.ok(text.includes('[custom]'))
 })
+
+test('renderRecallBlock 传 memorySearch:false 时保留告诫但去掉工具指引', () => {
+  const withTool = renderRecallBlock([{ text: '用户不吃香菜', category: 'user' }], { labels: { user: '关于用户' } })
+  assert.ok(withTool.includes('memory_search'))
+
+  const noTool = renderRecallBlock([{ text: '用户不吃香菜', category: 'user' }], {
+    labels: { user: '关于用户' },
+    memorySearch: false,
+  })
+  assert.ok(noTool.includes('用户不吃香菜'))
+  assert.ok(noTool.includes('[关于用户]'))
+  assert.ok(noTool.includes('过时'), '仍然要声明可能过时')
+  assert.ok(noTool.includes('和当前对话冲突时以当前对话为准'), '冲突告诫要保留')
+  assert.ok(!noTool.includes('memory_search'), '模型看不到工具时不该提它')
+})

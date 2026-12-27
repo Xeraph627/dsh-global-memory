@@ -356,7 +356,8 @@ export function selectRecall(query, rows, options = {}) {
  * 模型把不相关的记忆当既定事实用。
  *
  * @param {Array<object & { score?: number }>} rows 选中的条目
- * @param {{ labels?: Record<string, string> }} [options]
+ * @param {{ labels?: Record<string, string>, memorySearch?: boolean }} [options]
+ *   `memorySearch: false` 表示模型看不到 memory_search(如聊天模式),提示语里不提它。
  * @returns {string} 注入正文,没有条目时返回空串
  */
 export function renderRecallBlock(rows, options = {}) {
@@ -371,9 +372,13 @@ export function renderRecallBlock(rows, options = {}) {
     return `- ${head}${row.text.trim()}`
   })
 
+  const conflict =
+    options.memorySearch === false
+      ? '和当前对话冲突时以当前对话为准。'
+      : '和当前对话冲突时以当前对话为准;要更多细节用 memory_search 查。'
   return (
     '【可能相关的记忆】从长期记忆库里按本轮话题检索出来的条目,可能相关、也可能过时。\n' +
-    '和当前对话冲突时以当前对话为准;要更多细节用 memory_search 查。\n' +
+    conflict + '\n' +
     lines.join('\n')
   )
 }

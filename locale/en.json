@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Global Memory",
-    "description": "A long-term memory library shared across sessions and profiles. The model can write and search memories; the Remember button beside a reply saves that reply straight into organized memory, and Settings > Agent Memory lets you review, edit and archive entries. Organized memory is injected into the system prompt on the first turn of a session, and auto-recall can pull in related entries on each turn by topic. Individual entries and whole categories can be set to skip first-turn injection to save context.",
+    "description": "Long-term memory shared across sessions and profiles. Click Remember under a reply, or manage entries under Global Memory in the sidebar; model-written entries go to Pending first. Organized entries are injected on the first turn (in Chat mode they arrive as a context message on the first step). Auto-write and auto-recall are off by default. Options and import/export live in the plugin's Settings tab.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -343,9 +343,10 @@ export function bucketByCategory(rows, allowed) {
  * 算进去会让那句「还有 N 条没放进来」变成误导。
  *
  * @param {Array<{ id?: string, category?: string, text?: string, noInject?: boolean }>} rows 条目
- * @param {{ budgetChars?: number, labels?: Record<string, string>, categories?: Array<{ name: string, label?: string }>|string[], excludedCategories?: Iterable<string> }} [options]
+ * @param {{ budgetChars?: number, labels?: Record<string, string>, categories?: Array<{ name: string, label?: string }>|string[], excludedCategories?: Iterable<string>, memorySearch?: boolean }} [options]
  *   传 `categories` 时按这份分类表分桶和取展示名(自定义分类不再被归到 other);
  *   不传保持内置六类的旧行为。`labels` 优先于分类表里的展示名。
+ *   `memorySearch: false` 表示模型看不到 memory_search(如聊天模式),省略提示里不提它。
  * @returns {{ text: string, included: number, omitted: number, truncated: boolean, skipped: number, includedIds: string[] }}
  */
 export function renderMemoryBlock(rows, options = {}) {
@@ -410,7 +411,9 @@ export function renderMemoryBlock(rows, options = {}) {
   const omitted = wanted - included
   let text = parts.join('\n\n')
   if (omitted > 0) {
-    const note = `\n\n（还有 ${omitted} 条记忆没放进来:需要时用 memory_search 查）`
+    const note = options.memorySearch === false
+      ? `\n\n（还有 ${omitted} 条记忆没放进来）`
+      : `\n\n（还有 ${omitted} 条记忆没放进来:需要时用 memory_search 查）`
     text += note
   }
   return { text, included, omitted, truncated: omitted > 0, skipped, includedIds }
@@ -439,9 +442,11 @@ export function renderHint(newRows, options = {}) {
   const detail = [...counts.entries()]
     .map(([cat, n]) => `${labels[cat] || cat} ×${n}`)
     .join('、')
-  const text =
-    `【记忆更新】本轮之前新增 ${rows.length} 条长期记忆（${detail}）。\n` +
-    `需要全文用 memory_search 查；和当前对话冲突时以当前对话为准。`
+  const conflict =
+    options.memorySearch === false
+      ? '和当前对话冲突时以当前对话为准。'
+      : '需要全文用 memory_search 查；和当前对话冲突时以当前对话为准。'
+  const text = `【记忆更新】本轮之前新增 ${rows.length} 条长期记忆（${detail}）。\n` + conflict
   return text.length <= maxChars ? text : text.slice(0, maxChars - 1) + '…'
 }
 

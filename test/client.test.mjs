@@ -179,6 +179,7 @@ function settingsReadResponse(overrides = {}) {
     editable: {
       autoMemory: false,
       hintEnabled: false,
+      completePromptInject: true,
       injectBudgetChars: 4000,
       maxWritesPerTurn: 3,
       organizedRawDisposition: 'archive',
@@ -415,7 +416,7 @@ test('bundle 结构:load 的 id 与包名一致,且交出 inject/apply', () => {
   assert.equal(typeof mod.apply, 'function')
 })
 
-test('apply 往 assistant-actions、settings.section、sidebar.panellist、main 各注册一次', () => {
+test('apply 往 assistant-actions、settings.section、sidebar.panellist、main、plugins.bundle.config 各注册一次', () => {
   const { mod, log, React } = loadBundle({ fetchImpl: async () => jsonResponse(200, {}) })
   const { ctx, dicts } = makeCtx(log)
   mod.apply(ctx)
@@ -424,6 +425,7 @@ test('apply 往 assistant-actions、settings.section、sidebar.panellist、main 
   assert.deepEqual(keys.sort(), [
     'conversation.chat.assistant-actions',
     'main',
+    'plugins.bundle.config',
     'settings.section',
     'sidebar.panellist',
   ])
@@ -437,13 +439,13 @@ test('apply 往 assistant-actions、settings.section、sidebar.panellist、main 
   assert.equal(section.opts.order, 24)
   // label 必须是 thunk:宿主每次投影都重读,切语言才能自动跟随
   assert.equal(typeof section.opts.label, 'function')
-  assert.equal(section.opts.label(), 'Agent 记忆')
+  assert.equal(section.opts.label(), '全局记忆')
 
   // 侧边栏入口:图标走 sidebar.panellist,主面板按同一个 id 作 main 的 key
   const icon = log.registered.find((r) => r.opts.name === 'sidebar.panellist')
   assert.equal(icon.opts.id, 'global-memory')
   assert.equal(typeof icon.opts.label, 'function')
-  assert.equal(icon.opts.label(), 'Agent 记忆')
+  assert.equal(icon.opts.label(), '全局记忆')
 
   const page = log.registered.find((r) => r.opts.name === 'main')
   assert.equal(page.opts.key, 'global-memory', 'main 的 key 必须和侧边栏 id 一致,否则点不进去')
@@ -452,8 +454,8 @@ test('apply 往 assistant-actions、settings.section、sidebar.panellist、main 
   assert.equal(dicts.length, 1)
   assert.equal(dicts[0].ns, 'global-memory')
   assert.ok(dicts[0].dicts.zh && dicts[0].dicts.en, '必须同时提供 zh 和 en')
-  assert.equal(dicts[0].dicts.zh['panel.title'], 'Agent 记忆')
-  assert.equal(dicts[0].dicts.en['panel.title'], 'Agent memory')
+  assert.equal(dicts[0].dicts.zh['panel.title'], '全局记忆')
+  assert.equal(dicts[0].dicts.en['panel.title'], 'Global Memory')
 })
 
 test('样式只注入一次', () => {
@@ -463,6 +465,22 @@ test('样式只注入一次', () => {
   mod.apply(ctx)
   const styled = log.styles.filter((s) => s.attributes['data-plugin-css'] === 'dsh-global-memory')
   assert.equal(styled.length, 1)
+})
+
+test('样式热重载:已有样式表内容旧了会就地更新,不再重复插一张', () => {
+  const { mod, log, document } = loadBundle({ fetchImpl: async () => jsonResponse(200, {}) })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const first = log.styles[0]
+  assert.ok(first.textContent.includes('.gm-optgroup'), '要带上插件页配置卡片的样式')
+  // 模拟热重载:DOM 里留着上一版的旧 <style>,内容缺了新规则
+  const stale = { ...first, textContent: '.gm-panel{display:flex}' }
+  const original = document.querySelector
+  document.querySelector = (sel) => (String(sel).includes('data-plugin-css') ? stale : original(sel))
+  mod.apply(ctx)
+  assert.equal(log.styles.length, 1, '不要重复插第二张样式表')
+  assert.ok(stale.textContent.includes('.gm-optgroup'), '旧样式表要就地补上新规则')
+  assert.ok(stale.textContent.includes('.gm-opt'), '旧规则也要还在')
 })
 
 test('记住按钮:点一下真发 POST /remember,成功后禁用并显示已记住', async () => {
@@ -703,7 +721,7 @@ test('侧边栏主面板:同一个面板挂到 main 槽,单层自己滚动', asy
 
   // 标题只出现一次:面板页头 + MemoryPanel 自己的说明行,不能重复标题
   const text = textOf(rerendered)
-  const titleHits = text.split('Agent 记忆').length - 1
+  const titleHits = text.split('全局记忆').length - 1
   assert.equal(titleHits, 1, '标题只该出现一次,别在页面头里重复')
 
   // 侧边栏图标只画 glyph,不抢按钮和标签的活
@@ -3058,4 +3076,199 @@ test('导入:后端回 ok:false 时不显示导入成功,预览条目留着可�
   assert.ok(!shown.includes('已导入'), '失败不能显示成导入成功')
   assert.equal(find(tree, (n) => n.type === 'textarea' && n.props.value === '带密钥的').length, 1, '条目还在,可以删掉重试')
   assert.equal(buttonByText(tree, '导入这 1 条') !== undefined, true, '还能再点一次')
+})
+
+// ---------- 插件页「设置」标签页(plugins.bundle.config) ----------
+
+test('插件页配置:注册在 plugins.bundle.config,key 是包名,不抢其他入口', () => {
+  const { mod, log } = loadBundle({ fetchImpl: async () => jsonResponse(200, {}) })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+
+  const cfg = log.registered.find((r) => r.opts.name === 'plugins.bundle.config')
+  assert.ok(cfg, '要往插件页配置槽注册')
+  assert.equal(cfg.opts.key, '@xeraph627/dsh-global-memory', 'key 必须是包名,宿主才认得是哪张卡片')
+  assert.equal(cfg.opts.order, undefined, 'keyed 槽按 key 认领,不需要 order')
+
+  // 旧入口一个都不能少:设置页、侧边栏、主面板、记住按钮
+  const names = log.registered.map((r) => r.opts.name).sort()
+  assert.deepEqual(names, [
+    'conversation.chat.assistant-actions',
+    'main',
+    'plugins.bundle.config',
+    'settings.section',
+    'sidebar.panellist',
+  ])
+})
+
+test('插件页配置:设置标签页里出现配置分组和导入导出,不重复整页的管理区块', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const cfg = log.registered.find((r) => r.opts.name === 'plugins.bundle.config')
+  React.render(cfg.Component({ view: 'page' }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+  const tree = React.render(cfg.Component({ view: 'page' }))
+
+  const text = textOf(tree)
+  // 配置分组齐全,并且都有开关/输入
+  for (const title of ['记录', '首轮注入', '自动召回', '整理与分类']) {
+    assert.ok(text.includes(title), `插件页配置要有「${title}」分组`)
+  }
+  assert.ok(text.includes('让模型自己判断该记什么'), '要能改自动记忆')
+  assert.ok(text.includes('记忆分类'), '要有分类表编辑器')
+  assert.ok(text.includes('只能在配置文件里改'), '只读的安全项也要显示')
+
+  // 导入导出在插件页也有
+  assert.ok(text.includes('导入与导出'), '要有导入导出分组')
+  assert.ok(text.includes('导入旧记忆'), '要有导入区块')
+  assert.ok(text.includes('导出记忆'), '要有导出区块')
+
+  // 真正的管理动作仍然只在整页里,插件页不重复堆一遍
+  assert.ok(!text.includes('生成整理草稿'), '插件页不放 AI 整理')
+  assert.ok(!text.includes('回退到这一代'), '插件页不放回退')
+  assert.equal(find(tree, (n) => n.type === 'button' && n.props.className && String(n.props.className).includes('gm-tab')).length, 0, '插件页不放条目列表 tab')
+  assert.equal(find(tree, (n) => n.type === 'button' && textOf(n).trim() === '刷新').length, 0, '插件页不放记忆列表的刷新按钮')
+  assert.equal(find(tree, (n) => n.props && n.props['data-dsh-global-memory-view'] !== undefined).length, 0, '不是整页版本')
+
+  // 分组标题只出现一次,没叠上旧的「选项」标题
+  assert.equal(text.split('记录').length - 1 >= 1, true)
+  assert.ok(!text.includes('这些开关只影响本插件的行为'), 'showHeading=false 时不该再画一遍选项标题')
+})
+
+test('插件页配置:和整页共用同一套接口,开关即时保存', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        const patch = JSON.parse(init.body).patch
+        const editable = (await settingsReadResponse({ autoMemory: patch.autoMemory === true }).json()).editable
+        return jsonResponse(200, { ok: true, revision: 1, editable })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const cfg = log.registered.find((r) => r.opts.name === 'plugins.bundle.config')
+  React.render(cfg.Component({ view: 'page' }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(cfg.Component({ view: 'page' }))
+  const auto = find(tree, (n) => n.props && n.props.role === 'switch')[0]
+  assert.ok(auto, '插件页配置里要有开关')
+  await auto.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+
+  assert.equal(writes.length, 1, '点开关要立刻发写请求')
+  assert.deepEqual(Object.keys(writes[0].patch), ['autoMemory'], '只发改动的那个字段')
+  tree = React.render(cfg.Component({ view: 'page' }))
+  assert.ok(textOf(tree).includes('已保存'), '保存成功要给反馈')
+})
+
+test('插件页配置:导出按钮在插件页也能用', async () => {
+  const bodies = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/export')) {
+        bodies.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, count: 1, text: '{"entries":[{"text":"a","category":"user"}]}' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const cfg = log.registered.find((r) => r.opts.name === 'plugins.bundle.config')
+  React.render(cfg.Component({ view: 'page' }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  const tree = React.render(cfg.Component({ view: 'page' }))
+  const btn = find(tree, (n) => n.type === 'button' && textOf(n).trim() === '导出')[0]
+  assert.ok(btn, '插件页要有导出按钮')
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  assert.deepEqual(bodies[0], { scope: 'organized', includeArchive: false })
+  assert.equal(log.blobs.length, 1, '要生成导出文件')
+})
+
+test('插件页配置:概述文档和简介写的是新入口,不残留旧名字', () => {
+  const root = join(here, '..')
+  const zh = JSON.parse(readFileSync(join(root, 'locale', 'zh.json'), 'utf8'))
+  const en = JSON.parse(readFileSync(join(root, 'locale', 'en.json'), 'utf8'))
+  assert.equal(zh.meta.title, '全局记忆')
+  assert.equal(en.meta.title, 'Global Memory')
+  assert.ok(zh.meta.description.length <= 220, `中文简介要短,别写成流水账(${zh.meta.description.length} 字)`)
+  assert.ok(en.meta.description.length <= 420, `英文简介要短(${en.meta.description.length} 字)`)
+  assert.ok(zh.meta.description.includes('全局记忆'), '中文简介要提到插件名')
+  assert.ok(en.meta.description.includes('Global Memory'), '英文简介要提到插件名')
+  assert.ok(zh.meta.description.includes('插件页「设置」'), '中文简介要说清选项在哪')
+  assert.ok(en.meta.description.includes("plugin's Settings tab"), '英文简介要说清选项在哪')
+  assert.ok(zh.meta.description.includes('记住'), '中文简介要说清记住按钮')
+  assert.ok(en.meta.description.includes('Remember'), '英文简介要说清 Remember 按钮')
+  assert.ok(zh.meta.description.includes('默认关'), '中文简介要说明哪些默认关着')
+  assert.ok(en.meta.description.includes('off by default'), '英文简介要说明哪些默认关着')
+
+  // 概述文档:保留预览图,并补几段短说明
+  for (const file of ['docs/DETAIL.zh.md', 'docs/DETAIL.md']) {
+    const md = readFileSync(join(root, file), 'utf8')
+    assert.ok(md.includes('![', '要保留预览图'))
+    assert.ok(md.trim().split('\n').filter((l) => l.trim() !== '').length >= 4, `${file} 不能只有一张图`)
+  }
+  // 预览图 16:9,纯路径,不带脚本
+  for (const file of ['docs/preview.zh.svg', 'docs/preview.svg']) {
+    const svg = readFileSync(join(root, file), 'utf8')
+    assert.ok(svg.includes('width="640"') && svg.includes('height="360"'), `${file} 要是 640×360`)
+    assert.ok(svg.includes('viewBox="0 0 640 360"'), `${file} viewBox 要同步`)
+    assert.ok(!/<text|<script|<animate|<foreignObject/.test(svg), `${file} 要纯路径,不带文字和脚本`)
+  }
+})
+
+
+test('选项:完整提示词预设的兜底开关默认开,点击写配置', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/settings/write')) {
+        const patch = JSON.parse(init.body).patch
+        writes.push(patch)
+        const editable = await settingsReadResponse({ completePromptInject: patch.completePromptInject === true }).json()
+        return jsonResponse(200, { ok: true, revision: 1, editable: editable.editable })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const sw = find(tree, (n) => n.props && n.props['data-key'] === 'completePromptInject')[0]
+  assert.ok(sw, '选项里要有「完整提示词预设里也注入记忆」开关')
+  assert.equal(sw.props['aria-checked'], 'true', '默认开着')
+  assert.ok(textOf(tree).includes('聊天模式'), '提示文案要提到聊天模式')
+
+  await sw.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0], { completePromptInject: false }, '点一下把开关写成 false')
+
+  tree = React.render(section.Component({ close() {} }))
+  const after = find(tree, (n) => n.props && n.props['data-key'] === 'completePromptInject')[0]
+  assert.equal(after.props['aria-checked'], 'false', '保存后回填成关闭')
 })

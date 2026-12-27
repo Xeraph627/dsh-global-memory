@@ -90,6 +90,15 @@ const HINT_FORM = 'notice'
 const RECALL_KIND = `${name}/recall`
 
 /**
+ * 完整系统提示词预设(complete: true,如聊天模式、极简模式)里的首轮记忆
+ * 走消息兜底时的 source.kind。
+ *
+ * 和 HINT_KIND 分开:一个是「首轮记忆」,一个是「会话中途的增量提示」,
+ * 界面上该显示成两种不同的东西,排查问题时也能一眼分开。
+ */
+const FIRST_TURN_KIND = `${name}/first-turn`
+
+/**
  * 从本轮认领的消息里取最后一条用户正文,当检索用的查询。
  *
  * 取**最后一条**而不是拼接:用户连发几条时,最新那句才代表当前话题。
@@ -108,7 +117,7 @@ function userTextOf(messages) {
     if (!message || message.role !== 'user') continue
     const kind = message.source?.kind
     // 自己注入的东西不算用户说的话
-    if (kind === HINT_KIND || kind === RECALL_KIND) continue
+    if (kind === HINT_KIND || kind === RECALL_KIND || kind === FIRST_TURN_KIND) continue
     const text = extractTextFromBlocks(message.content)
     if (text !== '') return text
   }
@@ -144,6 +153,14 @@ export const Config = z.object({
     .default(4000)
     .volatile()
     .description('首轮注入系统提示的记忆正文字符上限。超出部分按分类整块裁掉,并注明省略条数。'),
+  completePromptInject: z
+    .boolean()
+    .default(true)
+    .volatile()
+    .description(
+      '预设使用完整系统提示词(complete: true,如聊天模式、极简模式)时,系统提示里塞不进记忆段,' +
+        '改为在会话第一步把首轮记忆作为一条上下文消息注入。关闭后这类预设里不注入首轮记忆。',
+    ),
   maxWritesPerTurn: z
     .number()
     .default(DEFAULT_MAX_WRITES_PER_TURN)
@@ -312,6 +329,8 @@ export function readConfig(config) {
   return {
     autoMemory: get('autoMemory') === true,
     injectBudgetChars: Math.max(200, Number(get('injectBudgetChars')) || 4000),
+    // 完整系统提示词预设(聊天模式等)里,首轮记忆改走 pre-step 消息兜底。默认开。
+    completePromptInject: get('completePromptInject') !== false,
     maxWritesPerTurn: Math.max(1, Number(get('maxWritesPerTurn')) || DEFAULT_MAX_WRITES_PER_TURN),
     hintEnabled: get('hintEnabled') === true,
     // 这个字段没标 volatile,所以是裸值;走 get 也一样,留个统一的读法。
@@ -412,6 +431,15 @@ export function apply(ctx, config) {
    * @type {Map<string, string>}
    */
   const frozenInject = new Map()
+
+  /**
+   * 这个会话最近一次组装是否处于「完整系统提示词」预设:存在 `complete: true`
+   * 的段时,宿主会在 waterfall 结束后把它恢复成唯一段落,我们追加的系统段会被
+   * 丢掉。这时首轮记忆改在 pre-step 里作为一条上下文消息投递。
+   * 由 system-prompt/assemble 每次按实际可见的段设置。
+   * @type {Map<string, boolean>}
+   */
+  const completeFallbackSessions = new Map()
 
   /**
    * 打开存储。失败不抛 —— 插件保持「工具报错但不炸宿主」。
@@ -1288,6 +1316,7 @@ export function apply(ctx, config) {
       autoMemory: (v) => v === true,
       hintEnabled: (v) => v === true,
       allowNewCategories: (v) => v === true,
+      completePromptInject: (v) => v === true,
       injectBudgetChars: (v) => Math.max(200, Math.min(20000, Math.floor(Number(v) || 0) || 4000)),
       maxWritesPerTurn: (v) => Math.max(1, Math.min(20, Math.floor(Number(v) || 0) || DEFAULT_MAX_WRITES_PER_TURN)),
       organizedRawDisposition: (v) => (v === 'keep' || v === 'delete' ? v : 'archive'),
@@ -1352,6 +1381,7 @@ export function apply(ctx, config) {
       autoMemory: cfg.autoMemory,
       hintEnabled: cfg.hintEnabled,
       allowNewCategories: cfg.allowNewCategories,
+      completePromptInject: cfg.completePromptInject,
       injectBudgetChars: cfg.injectBudgetChars,
       maxWritesPerTurn: cfg.maxWritesPerTurn,
       organizedRawDisposition: cfg.organizedRawDisposition,
@@ -1715,6 +1745,9 @@ export function apply(ctx, config) {
    */
   const frozenInjectedIds = new Map()
 
+  /** 已经投递过首轮记忆消息的会话(每个会话只投一次)。 @type {Set<string>} */
+  const firstTurnDelivered = new Set()
+
   /**
    * 注入三处(首轮注入、增量提示、自动召回)共用的分类表与展示名。
    *
@@ -1745,11 +1778,47 @@ export function apply(ctx, config) {
   }
 
   /**
+   * 这个 Agent 能不能碰到 memory_search 工具。
+   *
+   * 预设可以给工具根注册表配白名单(聊天模式的 native 根只放行
+   * web_search / web_fetch),这时模型看不到也调不动记忆工具,注入文案里
+   * 就不能再让它去查 memory_search。PTC 预设的根只直接列出 run_code,
+   * 但记忆工具仍在程序绑定里可用,按 getRegistration 判断。拿不到工具
+   * 服务(极简测试桩、旧宿主)时按「可见」处理,保持旧文案不变。
+   *
+   * @param {any} agent agent 作用域
+   * @returns {boolean}
+   */
+  function memorySearchVisible(agent) {
+    try {
+      const tools = ctx.tools
+      if (!tools || typeof tools.getAll !== 'function') return true
+      const entries = tools.getAll(agent)
+      if (Array.isArray(entries) && entries.some((d) => d && d.name === 'memory_search')) return true
+      const onlyRunCode = Array.isArray(entries) && entries.some((d) => d && d.name === 'run_code')
+      if (onlyRunCode && typeof tools.getRegistration === 'function') {
+        return tools.getRegistration('memory_search', agent) !== undefined
+      }
+      return false
+    } catch {
+      return true
+    }
+  }
+
+  /** 首轮记忆正文前的说明;模型没有 memory_search 时不教它去调一个不存在的工具。 */
+  function memoryPreamble(withTool) {
+    return withTool
+      ? '以下是跨会话积累的长期记忆。与当前对话冲突时以当前对话为准;\n需要更多细节或原文时用 memory_search 查。'
+      : '以下是跨会话积累的长期记忆。与当前对话冲突时以当前对话为准。'
+  }
+
+  /**
    * 首轮注入正文。同一个会话算一次就不变 —— 这是前缀缓存能命中的前提。
    * @param {string|undefined} sessionId 会话 id
+   * @param {boolean} [memorySearch] 这个会话里 memory_search 是否可用(决定省略提示的措辞)
    * @returns {string} 注入文本(空串 = 不注入)
    */
-  function frozenBlockFor(sessionId) {
+  function frozenBlockFor(sessionId, memorySearch = true) {
     const key = sessionId ?? ''
     const hit = frozenInject.get(key)
     if (hit !== undefined) return hit
@@ -1766,6 +1835,7 @@ export function apply(ctx, config) {
       categories: taxonomy.categories,
       labels: taxonomy.labels,
       excludedCategories: cfg.noInjectCategories,
+      memorySearch,
     })
     // 已注入集合直接由渲染结果给出。**不要在这里另写一套裁剪逻辑**:
     // 之前那么干过,渲染那边一加跳过条件(条目标记、分类排除)就会和这里
@@ -1793,7 +1863,17 @@ export function apply(ctx, config) {
   ctx.on('system-prompt/assemble', async (assembly, context, next) => {
     const assembled = await next()
     try {
-      const text = frozenBlockFor(sessionIdOf(context?.agent?.session))
+      const sessionId = sessionIdOf(context?.agent?.session)
+      const complete = Array.isArray(assembled?.sections) && assembled.sections.some((s) => s && s.complete === true)
+      if (complete) {
+        // 完整系统提示词预设(聊天模式、极简模式):宿主会把系统提示恢复成只剩
+        // complete 段,监听器追加的段一律被丢掉。登记下来,改走 pre-step 消息兜底。
+        completeFallbackSessions.set(sessionId ?? '', true)
+        return assembled
+      }
+      completeFallbackSessions.delete(sessionId ?? '')
+      const visible = memorySearchVisible(context?.agent)
+      const text = frozenBlockFor(sessionId, visible)
       if (text === '') return assembled
       return {
         ...assembled,
@@ -1802,10 +1882,7 @@ export function apply(ctx, config) {
           {
             name: `${name}/long-term-memory`,
             order: MEMORY_SECTION_ORDER,
-            text:
-              '以下是跨会话积累的长期记忆。与当前对话冲突时以当前对话为准;\n' +
-              '需要更多细节或原文时用 memory_search 查。\n\n' +
-              text,
+            text: memoryPreamble(visible) + '\n\n' + text,
             interpolate: false,
           },
         ],
@@ -1860,7 +1937,7 @@ export function apply(ctx, config) {
         if (fresh.length === 0) return decision
 
         const taxonomy = injectionTaxonomy(fresh)
-        const text = renderHint(fresh, { ...taxonomy, maxChars: MAX_HINT_CHARS })
+        const text = renderHint(fresh, { ...taxonomy, maxChars: MAX_HINT_CHARS, memorySearch: memorySearchVisible(agent) })
         if (text === '') return decision
 
         hintWatermark.set(
@@ -1909,7 +1986,8 @@ export function apply(ctx, config) {
         // 首轮注入集合要在这里确保算过:如果本轮恰好是会话第一步,
         // frozenBlockFor 已经被 system-prompt/assemble 调过了,但没被调过
         // (比如那个钩子没挂上)也不能因此把全库都当成「没注入过」。
-        if (!frozenInjectedIds.has(sessionKey)) frozenBlockFor(sessionKey)
+        const memorySearch = memorySearchVisible(agent)
+        if (!frozenInjectedIds.has(sessionKey)) frozenBlockFor(sessionKey, memorySearch)
         const already = frozenInjectedIds.get(sessionKey) || new Set()
 
         const query = userTextOf(messages)
@@ -1937,7 +2015,10 @@ export function apply(ctx, config) {
         })
         if (picked.rows.length === 0) return decision
 
-        const text = renderRecallBlock(picked.rows, { labels: injectionTaxonomy(picked.rows).labels })
+        const text = renderRecallBlock(picked.rows, {
+          labels: injectionTaxonomy(picked.rows).labels,
+          memorySearch,
+        })
         if (text === '') return decision
 
         logger.info?.(`[${name}] 自动召回 ${picked.rows.length} 条(候选 ${picked.considered} 条)`)
@@ -1974,14 +2055,57 @@ export function apply(ctx, config) {
     return next()
   })
 
+  // ---------- 完整系统提示词预设的首轮记忆消息兜底 ----------
+
+  /**
+   * 聊天模式、极简模式这类预设的人设带 `complete: true`,宿主会把系统提示
+   * 恢复成只剩人设那一句,监听器追加的系统段全被丢掉 —— 记忆进不了模型视野。
+   * 这里在会话第一步把同一份按会话冻结的记忆块,作为一条带来源标记的上下文
+   * 消息投进历史(和自动召回、中途提示同一条路;消息不受 complete 影响)。
+   *
+   * - 只投一次:`firstTurnDelivered` 按会话记着,后续步骤/回合不再投。
+   * - 首轮投过的条目照样记进 `frozenInjectedIds`,自动召回不会重复补。
+   * - `completePromptInject` 关掉时完全不投。
+   * - 只在 assemble 确认本会话存在 complete 段(`completeFallbackSessions`)时投;
+   *   标准模式等照旧走系统提示段,不会多一条消息。
+   */
+  ctx.on('agent/pre-step', async ({ agent, step, signal }, next) => {
+    const decision = await next()
+    if (decision?.kind === 'reject' || signal?.aborted) return decision
+    try {
+      if (!cfg.completePromptInject || store === null || step !== 1) return decision
+      const sessionKey = sessionIdOf(agent?.session) ?? ''
+      if (completeFallbackSessions.get(sessionKey) !== true) return decision
+      if (firstTurnDelivered.has(sessionKey)) return decision
+      // 先记成已投:即使这次没内容(库空)也不每步重试;之后新增走 hint/recall。
+      firstTurnDelivered.add(sessionKey)
+
+      const visible = memorySearchVisible(agent)
+      const text = frozenBlockFor(sessionKey, visible)
+      if (text === '') return decision
+
+      const message = createUserMessage({
+        content: [{ type: 'text', text: memoryPreamble(visible) + '\n\n' + text }],
+        source: { kind: FIRST_TURN_KIND, form: HINT_FORM },
+      })
+      // 必须 spread:要保住 startsRequestSeries 等既有字段
+      return { ...decision, messages: [...(decision.messages ?? []), message] }
+    } catch (error) {
+      logger.error?.(`[${name}] 首轮记忆消息投递失败,跳过: ${error instanceof Error ? error.message : String(error)}`)
+      return decision
+    }
+  })
+
   // 插件卸载:清缓存
   ctx.effect(() => () => {
     frozenInject.clear()
     frozenInjectedIds.clear()
+    completeFallbackSessions.clear()
+    firstTurnDelivered.clear()
     hintWatermark.clear()
     limiter.clear()
   }, `${name}: caches`)
 }
 
 /** 诊断/测试用的只读导出。 */
-export const internals = { DOMAIN_NAME, HINT_KIND, HINT_FORM, RECALL_KIND, sessionIdOf, userTextOf }
+export const internals = { DOMAIN_NAME, HINT_KIND, HINT_FORM, RECALL_KIND, FIRST_TURN_KIND, sessionIdOf, userTextOf }
