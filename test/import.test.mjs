@@ -122,3 +122,99 @@ test('非字符串输入不崩', () => {
   assert.equal(parseLegacyMemory(undefined).reason, 'empty-input')
   assert.equal(parseLegacyMemory(123).reason, 'empty-input')
 })
+
+// ---------- 导出的条目标记随备份回来(0.3.2) ----------
+
+test('单条 JSON 的 locked / noInject 为严格 true 时原样保留', () => {
+  const r = parseLegacyMemory(JSON.stringify({
+    entries: [
+      { text: '锁过的', category: 'user', locked: true },
+      { text: '不首轮注入的', category: 'fact', noInject: true },
+      { text: '两个都有', category: 'rule', locked: true, noInject: true },
+    ],
+  }))
+  assert.deepEqual(r.entries, [
+    { text: '锁过的', category: 'user', locked: true },
+    { text: '不首轮注入的', category: 'fact', noInject: true },
+    { text: '两个都有', category: 'rule', locked: true, noInject: true },
+  ])
+})
+
+test('没有标记的条目输出形状不变,不凭空加字段', () => {
+  const r = parseLegacyMemory(JSON.stringify({
+    entries: [
+      { text: '普通一条', category: 'user' },
+      { text: '显式 false 的', category: 'fact', locked: false, noInject: false },
+      { text: '脏值的不算', category: 'user', locked: 'true', noInject: 1 },
+      { text: '别的字符串不算', category: 'fact', noInject: 'yes' },
+    ],
+  }))
+  for (const e of r.entries) {
+    assert.deepEqual(Object.keys(e).sort(), ['category', 'text'], `${e.text} 不该多出字段`)
+    assert.equal(e.locked, undefined)
+    assert.equal(e.noInject, undefined)
+  }
+  // 旧数组格式(不含标记)也照旧
+  const arr = parseLegacyMemory('[{"text":"A","category":"user","locked":true,"noInject":true}]')
+  assert.deepEqual(arr.entries, [{ text: 'A', category: 'user', locked: true, noInject: true }])
+})
+
+test('纯文本/字符串数组不带标记(标记只从 JSON 对象的字段来)', () => {
+  const text = parseLegacyMemory('locked: true 只是一句普通的话')
+  assert.equal(text.entries.length, 1)
+  assert.equal(text.entries[0].locked, undefined)
+  const strs = parseLegacyMemory('["第一条","第二条"]')
+  assert.equal(strs.entries.length, 2)
+  for (const e of strs.entries) {
+    assert.deepEqual(Object.keys(e).sort(), ['category', 'text'])
+  }
+})
+
+test('导入解析按传入的分类表校验:自定义分类不再是 other', () => {
+  const raw = JSON.stringify({
+    entries: [
+      { text: '吃的记忆', category: 'food', locked: true },
+      { text: '表外旧分类', category: 'user' },
+    ],
+  })
+  const custom = [{ name: 'food', label: '吃的' }, { name: 'other', label: '其它' }]
+  const r = parseLegacyMemory(raw, { categories: custom })
+  assert.deepEqual(r.entries, [
+    { text: '吃的记忆', category: 'food', locked: true },
+    { text: '表外旧分类', category: 'other' },
+  ])
+  // 不传 options 时仍旧全按内置表校验
+  const legacy = parseLegacyMemory(raw)
+  assert.equal(legacy.entries[0].category, 'other')
+  assert.equal(legacy.entries[0].locked, true, '分类不认得,标记也照样保住')
+})
+
+test('allowNewCategories 开着时表外但形状合法的分类名保留', () => {
+  const raw = JSON.stringify({
+    entries: [
+      { text: '新长出来的分类', category: ' Travel ', noInject: true },
+      { text: '不合法的名字', category: '垃圾 分类!!' },
+    ],
+  })
+  const custom = [{ name: 'food', label: '吃的' }]
+  const r = parseLegacyMemory(raw, { categories: custom, allowNewCategories: true })
+  assert.equal(r.entries[0].category, 'travel', '大小写/空白归整后保留')
+  assert.equal(r.entries[0].noInject, true)
+  assert.equal(r.entries[1].category, 'other', '不合法的仍旧落 other')
+  // 关着时表外一律归 other
+  const closed = parseLegacyMemory(raw, { categories: custom })
+  assert.equal(closed.entries[0].category, 'other')
+  // 纯键值表用自定义表名做分类时也按同一套规则
+  const kv = parseLegacyMemory('{"food":"吃的一条","user":"表外的一条"}', { categories: custom })
+  assert.equal(kv.entries.find((e) => e.text === '吃的一条').category, 'food')
+  assert.equal(kv.entries.find((e) => e.text === '表外的一条').category, 'other')
+})
+
+test('嵌套在包装对象里的带标记条目也保留标记', () => {
+  const r = parseLegacyMemory(JSON.stringify({
+    data: { items: [{ text: '深处的条目', category: 'fact', locked: true }] },
+  }))
+  assert.equal(r.entries.length, 1)
+  assert.equal(r.entries[0].locked, true)
+  assert.equal(r.entries[0].noInject, undefined)
+})

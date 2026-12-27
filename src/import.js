@@ -14,7 +14,7 @@
  * @module @xeraph627/dsh-global-memory/src/import
  */
 
-import { MAX_TEXT_CHARS, normalizeCategory } from './pure.js'
+import { MAX_TEXT_CHARS, normalizeCategory, sanitizeCategoryName } from './pure.js'
 
 /** 一次导入最多接受多少条。超出的部分丢弃并在结果里报数。 */
 export const IMPORT_MAX_ENTRIES = 500
@@ -51,17 +51,52 @@ function textOf(value) {
 }
 
 /**
+ * 把外来条目里的分类名规整进当前配置。
+ *
+ * 和 `MemoryStore.cat` 的校验保持一致:开着 `allowNewCategories` 时,形状合法
+ * 的表外名字原样保留(AI 自己长出来的分类不能因为导出再导入就变成 other);
+ * 没开时表外一律归 `other`。
+ *
+ * @param {unknown} value 原始分类名
+ * @param {{ allowed?: Array<{ name: string }>|string[], allowNewCategories?: boolean }} [options]
+ * @returns {string} 分类名
+ */
+function importCategory(value, options = {}) {
+  const allowed = options.allowed
+  if (options.allowNewCategories === true) {
+    const fresh = sanitizeCategoryName(value)
+    if (fresh !== null) return fresh
+  }
+  return normalizeCategory(value, allowed)
+}
+
+/**
  * 从一个任意值里抠出分类。
  * @param {any} value 候选
+ * @param {{ allowed?: Array<{ name: string }>|string[], allowNewCategories?: boolean }} [options]
  * @returns {string} 分类(兜底 other)
  */
-function categoryOf(value) {
+function categoryOf(value, options = {}) {
   if (value === null || typeof value !== 'object') return 'other'
   for (const field of CATEGORY_FIELDS) {
     const hit = value[field]
-    if (typeof hit === 'string' && hit.trim() !== '') return normalizeCategory(hit)
+    if (typeof hit === 'string' && hit.trim() !== '') return importCategory(hit, options)
   }
   return 'other'
+}
+
+/**
+ * 条目级的两个标记:只认严格的 `true`,不是真值就不带字段。
+ *
+ * 没带标记的条目保持原来的 `{ text, category }` 形状,旧导出/别的插件给的
+ * 文件解析出来不会凭空多出 `locked: false` 之类的东西。
+ *
+ * @param {any} node 单条对象
+ * @param {{ locked?: boolean, noInject?: boolean }} entry 待写入的条目
+ */
+function copyEntryMarks(node, entry) {
+  if (node.locked === true) entry.locked = true
+  if (node.noInject === true) entry.noInject = true
 }
 
 /**
@@ -101,9 +136,10 @@ function tryParseJson(raw) {
  * 把解析出来的 JSON 值展开成待入队的条目。
  * 支持:数组、对象数组、包装对象、纯键值对象。
  * @param {any} value 已解析的 JSON
- * @returns {Array<{ text: string, category: string }>} 条目
+ * @param {{ allowed?: Array<{ name: string }>|string[], allowNewCategories?: boolean }} [options] 分类校验选项
+ * @returns {Array<{ text: string, category: string, locked?: boolean, noInject?: boolean }>} 条目
  */
-function entriesFromJson(value) {
+function entriesFromJson(value, options = {}) {
   const out = []
 
   /** 递归展开一个值。 */
@@ -136,21 +172,26 @@ function entriesFromJson(value) {
     const text = textOf(node)
     if (text !== '') {
       const clamped = clampText(text)
-      if (clamped !== '') out.push({ text: clamped, category: categoryOf(node) })
+      if (clamped !== '') {
+        const entry = { text: clamped, category: categoryOf(node, options) }
+        // 自家导出格式带 locked / noInject:原样认回来,导入时才能回到正式层并保住标记
+        copyEntryMarks(node, entry)
+        out.push(entry)
+      }
       return
     }
 
     // 没有可识别的正文字段 → 当成纯键值表:键是分类,值是条目
     for (const [key, val] of Object.entries(node)) {
       if (Array.isArray(val)) {
-        const cat = normalizeCategory(key)
+        const cat = importCategory(key, options)
         for (const item of val) {
           const t = clampText(textOf(item) || (typeof item === 'string' ? item : ''))
           if (t !== '') out.push({ text: t, category: cat })
         }
       } else if (typeof val === 'string' && val.trim() !== '') {
         const t = clampText(val)
-        if (t !== '') out.push({ text: t, category: normalizeCategory(key) })
+        if (t !== '') out.push({ text: t, category: importCategory(key, options) })
       }
     }
   }
@@ -200,12 +241,20 @@ function entriesFromText(raw) {
  * 不抛错。失败的信号是 `entries` 为空 + `reason` 有值。
  *
  * @param {string} raw 原文(文件内容或用户粘贴的文本)
- * @returns {{ entries: Array<{ text: string, category: string }>, reason?: string, dropped: number, format: string }}
- *   `dropped` 是超出上限被丢弃的条数;`format` 是识别到的格式(json / text / empty)
+ * @param {{ categories?: Array<{ name: string }>|string[], allowNewCategories?: boolean }} [options]
+ *   当前配置的分类表与 `allowNewCategories`。不传就按内置分类校验,和旧行为一致。
+ * @returns {{ entries: Array<{ text: string, category: string, locked?: boolean, noInject?: boolean }>, reason?: string, dropped: number, format: string }}
+ *   `dropped` 是超出上限被丢弃的条数;`format` 是识别到的格式(json / text / empty)。
+ *   带 `locked` / `noInject` 的条目来自带标记的 JSON(例如本插件导出的备份)。
  */
-export function parseLegacyMemory(raw) {
+export function parseLegacyMemory(raw, options = {}) {
   if (typeof raw !== 'string' || raw.trim() === '') {
     return { entries: [], reason: 'empty-input', dropped: 0, format: 'empty' }
+  }
+
+  const parseOptions = {
+    allowed: Array.isArray(options?.categories) ? options.categories : undefined,
+    allowNewCategories: options?.allowNewCategories === true,
   }
 
   let entries = []
@@ -214,7 +263,7 @@ export function parseLegacyMemory(raw) {
   const parsed = tryParseJson(raw)
   if (parsed.ok) {
     format = 'json'
-    entries = entriesFromJson(parsed.value)
+    entries = entriesFromJson(parsed.value, parseOptions)
     // JSON 解出来是空(比如 `{}`、`[]`)→ 退回按文本切,总比什么都没有强
     if (entries.length === 0) {
       entries = entriesFromText(raw)

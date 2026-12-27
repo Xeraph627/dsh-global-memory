@@ -212,7 +212,8 @@ export class MemoryStore {
    * @param {string} [input.sessionId] 来源会话
    * @param {string} [input.profile] 来源 profile
    * @param {string} [input.messageId] 来源消息
-   * @param {boolean} [input.locked] 是否锁住(不让整理覆盖)
+   * @param {boolean} [input.locked] 是否锁住(不让整理覆盖)。只对正式条目有意义
+   * @param {boolean} [input.noInject] 是否不首轮注入。只对正式条目有意义
    * @returns {Promise<{ ok: boolean, id?: string, reason?: string, detail?: any, entry?: object }>}
    */
   async write(input) {
@@ -249,7 +250,13 @@ export class MemoryStore {
     if (typeof input?.sessionId === 'string' && input.sessionId !== '') entry.sourceSessionId = input.sessionId
     if (typeof input?.profile === 'string' && input.profile !== '') entry.sourceProfile = input.profile
     if (typeof input?.messageId === 'string' && input.messageId !== '') entry.sourceMessageId = input.messageId
-    if (input?.locked === true) entry.locked = true
+    // 两个标记只属于正式条目:raw 流水不认它们(待整理区既锁不住也不会注入)。
+    // 所以只有写进 organized 时才落字段,写 raw 时传了也丢掉 —— 否则导入带标记的
+    // 条目落到流水里,标记会被悄悄擦掉,备份就还原不回去了。
+    if (into === 'organized') {
+      if (input?.locked === true) entry.locked = true
+      if (input?.noInject === true) entry.noInject = true
+    }
 
     await this[into].put(entry.id, entry)
     return { ok: true, id: entry.id, entry }
@@ -358,7 +365,10 @@ export class MemoryStore {
    * 整理结果是模型生成的,用户不会逐条核;导入的是用户自己的东西,
    * 少了哪条他看得出来。
    *
-   * @param {Array<{ text: string, category?: string }>} entries 待写条目
+   * 条目标记(`locked` / `noInject`)原样透传给 `write`,由它决定落不落盘:
+   * 只有 `into: 'organized'` 才保留,写 raw 流水时一律丢掉。
+   *
+   * @param {Array<{ text: string, category?: string, locked?: boolean, noInject?: boolean }>} entries 待写条目
    * @param {{ into?: string, origin?: string }} [options] 落层与来源
    * @returns {Promise<{ ok: boolean, written: number, rejected: number, reasons: Record<string, number>, ids: string[] }>}
    */
@@ -377,6 +387,8 @@ export class MemoryStore {
       const r = await this.write({
         text: item?.text,
         category: item?.category,
+        locked: item?.locked === true,
+        noInject: item?.noInject === true,
         into,
         origin,
       })

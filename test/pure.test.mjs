@@ -285,6 +285,77 @@ test('renderHint 超长时硬截断', () => {
   assert.ok(hint.length <= 80)
 })
 
+// ---------- 自定义分类表的展示名与归属桶(0.3.2) ----------
+
+test('bucketByCategory 按传入的分类表分桶:自定义分类有自己的桶,不再掉进 other', () => {
+  const rows = [
+    { category: 'food', text: '爱吃大白饭' },
+    { category: 'user', text: '表外旧分类' },
+    { category: 'food', text: '不吃苦瓜' },
+  ]
+  const buckets = bucketByCategory(rows, [{ name: 'food', label: '吃的' }, { name: 'other', label: '其它' }])
+  assert.deepEqual([...buckets.keys()], ['food', 'other'], '桶顺序跟着分类表')
+  assert.deepEqual(buckets.get('food').map((r) => r.text), ['爱吃大白饭', '不吃苦瓜'])
+  assert.deepEqual(buckets.get('other').map((r) => r.text), ['表外旧分类'])
+  // 字符串数组也认,显示名退回分类名本身
+  const str = bucketByCategory([{ category: 'food', text: 'x' }], ['food'])
+  assert.equal(str.get('food').length, 1)
+  // 表里没写 other 也要自动兜底
+  const noOther = bucketByCategory([{ category: 'nope', text: 'y' }], ['food'])
+  assert.deepEqual(noOther.get('other').map((r) => r.text), ['y'])
+})
+
+test('renderMemoryBlock 传 categories 时自定义分类用配置的展示名分组', () => {
+  const rows = [
+    { id: 'a', category: 'food', text: '主人爱吃大白饭' },
+    { id: 'b', category: 'user', text: '旧分类表留下的一条' },
+  ]
+  const categories = [{ name: 'food', label: '吃的' }, { name: 'other', label: '其它' }]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000, categories })
+  assert.ok(r.text.includes('【吃的】\n- 主人爱吃大白饭'), r.text)
+  assert.ok(r.text.includes('【其它】\n- 旧分类表留下的一条'), '表外分类归 other,标题用分类表里的展示名')
+  assert.ok(!r.text.includes('【其它】\n- 主人爱吃大白饭'), '自定义分类不能掉进 other')
+  assert.equal(r.included, 2)
+  // 不传 categories 仍旧走内置表
+  const legacy = renderMemoryBlock(rows, { budgetChars: 4000 })
+  assert.ok(legacy.text.includes('【其它】\n- 主人爱吃大白饭'), '没传分类表时维持旧行为')
+})
+
+test('renderMemoryBlock 传 categories 时预算截断、排除、noInject 规则不变', () => {
+  const categories = [{ name: 'food', label: '吃的' }, { name: 'meme', label: '梗' }]
+  const rows = [
+    { id: 'a', category: 'food', text: '保留的' },
+    { id: 'b', category: 'food', text: '关掉的', noInject: true },
+    { id: 'c', category: 'meme', text: '整类排除的' },
+  ]
+  const r = renderMemoryBlock(rows, { budgetChars: 4000, categories, excludedCategories: ['meme'] })
+  assert.equal(r.included, 1)
+  assert.equal(r.skipped, 2)
+  assert.equal(r.omitted, 0)
+  assert.deepEqual(r.includedIds, ['a'])
+  assert.ok(!r.text.includes('整类排除的'))
+  assert.ok(!r.text.includes('关掉的'))
+  const tight = renderMemoryBlock([{ id: 'a', category: 'food', text: '很长的正文'.repeat(60) }], { budgetChars: 200, categories })
+  assert.equal(tight.truncated, true)
+  assert.ok(tight.text.length <= 400)
+})
+
+test('renderHint 传 categories 时自定义分类用自己的展示名,不传维持内置表', () => {
+  const rows = [
+    { category: 'food' },
+    { category: 'food' },
+    { category: 'project' },
+  ]
+  const custom = renderHint(rows, { categories: [{ name: 'food', label: '吃的' }, { name: 'project', label: '项目' }] })
+  assert.ok(custom.includes('3 条'))
+  assert.ok(custom.includes('吃的 ×2'), custom)
+  assert.ok(custom.includes('项目 ×1'), custom)
+  assert.ok(!custom.includes('其它'), '自定义分类不该被算进 other')
+  const legacy = renderHint(rows)
+  assert.ok(legacy.includes('关于用户 ×1') === false)
+  assert.ok(legacy.includes('其它 ×2'), '不传分类表:表外分类仍旧落 other')
+})
+
 test('extractTextFromBlocks 只取 text 块', () => {
   assert.equal(extractTextFromBlocks('直接字符串'), '直接字符串')
   assert.equal(

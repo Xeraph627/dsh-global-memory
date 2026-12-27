@@ -464,6 +464,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'imp.cancel': '放弃',
         'imp.done': '已导入 {n} 条到待整理区。',
         'imp.doneRejected': '已导入 {n} 条,{m} 条被跳过(重复或过长)。',
+        'imp.doneRestored': '已导入 {n} 条,其中 {r} 条带着原来的标记回到正式区。',
+        'imp.doneRestoredRejected': '已导入 {n} 条(其中 {r} 条回到正式区),{m} 条被跳过(重复或过长)。',
+        'imp.doneBoth': '已导入 {n} 条:{r} 条回到正式区,{p} 条进待整理区。',
+        'imp.doneBothRejected': '已导入 {n} 条({r} 条回到正式区,{p} 条进待整理区),{m} 条被跳过(重复或过长)。',
         'imp.again': '再导一批',
         'imp.errPreview': '读取失败:{msg}',
         'imp.errApply': '导入失败:{msg}',
@@ -686,6 +690,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'imp.cancel': 'Discard',
         'imp.done': 'Imported {n} entries into pending.',
         'imp.doneRejected': 'Imported {n}; {m} skipped (duplicate or too long).',
+        'imp.doneRestored': 'Imported {n} entries; {r} restored to organized with their marks.',
+        'imp.doneRestoredRejected': 'Imported {n} ({r} restored to organized); {m} skipped (duplicate or too long).',
+        'imp.doneBoth': 'Imported {n}: {r} restored to organized, {p} went to pending.',
+        'imp.doneBothRejected': 'Imported {n} ({r} restored to organized, {p} went to pending); {m} skipped (duplicate or too long).',
         'imp.again': 'Import another batch',
         'imp.errPreview': 'Read failed: {msg}',
         'imp.errApply': 'Import failed: {msg}',
@@ -1775,10 +1783,18 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           if (out && out.ok) {
             const written = out.written || 0
             const rejected = out.rejected || 0
+            // restored:带标记还原回正式区的条数;pending:照旧进待整理区的条数。
+            const restored = out.restored || 0
+            const pending = out.pending || 0
+            let key = 'imp.done'
+            if (restored > 0 || pending > 0) {
+              if (restored > 0 && pending > 0) key = 'imp.doneBoth'
+              else if (restored > 0) key = 'imp.doneRestored'
+            }
             setNote(
               rejected > 0
-                ? t('imp.doneRejected', { n: written, m: rejected })
-                : t('imp.done', { n: written }),
+                ? t(key + 'Rejected', { n: written, r: restored, p: pending, m: rejected })
+                : t(key, { n: written, r: restored, p: pending }),
             )
             setPhase('done')
             setEntries([])
@@ -1881,6 +1897,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               React.createElement(
                 'div',
                 { className: 'gm-row' },
+                // 备份里带来的条目标记:让用户在确认导入前就能看到哪几条会回正式区
+                entry.locked === true
+                  ? React.createElement('span', { className: 'gm-badge locked' }, t('panel.locked'))
+                  : null,
+                entry.noInject === true
+                  ? React.createElement('span', { className: 'gm-badge' }, t('panel.noInjectBadge'))
+                  : null,
                 React.createElement(
                   'select',
                   {

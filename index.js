@@ -1544,7 +1544,10 @@ export function apply(ctx, config) {
             return { status: 400, body: { ok: false, error: 'missing-input' } }
           }
 
-          const parsed = parseLegacyMemory(raw)
+          const parsed = parseLegacyMemory(raw, {
+            categories: cfg.categories,
+            allowNewCategories: cfg.allowNewCategories,
+          })
           if (parsed.entries.length === 0) {
             return {
               status: 200,
@@ -1574,21 +1577,69 @@ export function apply(ctx, config) {
 
           // 用户在预览里可能改过正文/分类,这里照样过写闸(规范化 + 密钥 + 去重)。
           // 单条被拒不影响其余 —— 导入是自家存量数据,不该因为一条重复就全丢。
-          const result = await s.writeMany(
-            entries.map((e) => ({
+          //
+          // 带 locked / noInject 的条目(自家导出的备份)要回正式层 organized,
+          // 否则 raw 不认这两个标记,还原就丢了一半。没带标记的旧格式照旧进 raw
+          // 待整理区,行为不变。两层各写一批、各过写闸、各计数;单条被拒不连累别人。
+          const marked = []
+          const plain = []
+          for (const e of entries) {
+            const locked = e?.locked === true
+            const noInject = e?.noInject === true
+            // 开着 allowNewCategories 时,表外但形状合法的分类原样保留,
+            // 和 store.cat 的写入校验一致;否则表外归 other。
+            const fresh = cfg.allowNewCategories ? sanitizeCategoryName(e?.category) : null
+            const entry = {
               text: typeof e?.text === 'string' ? e.text : '',
-              category: safeCategory(e?.category, cfg.categories),
-            })),
-            { into: 'raw', origin: 'import' },
-          )
-          return { body: { ...result, stats: s.stats() } }
+              category: fresh !== null ? fresh : safeCategory(e?.category, cfg.categories),
+            }
+            if (locked || noInject) {
+              if (locked) entry.locked = true
+              if (noInject) entry.noInject = true
+              marked.push(entry)
+            } else {
+              plain.push(entry)
+            }
+          }
+
+          const reasons = {}
+          const ids = []
+          let restored = 0
+          let pending = 0
+          const writeGroup = async (list, into) => {
+            if (list.length === 0) return
+            const r = await s.writeMany(list, { into, origin: 'import' })
+            if (into === 'organized') restored += r.written
+            else pending += r.written
+            for (const key of Object.keys(r.reasons)) {
+              reasons[key] = (reasons[key] || 0) + r.reasons[key]
+            }
+            for (const id of r.ids) ids.push(id)
+          }
+          await writeGroup(marked, 'organized')
+          await writeGroup(plain, 'raw')
+
+          const written = restored + pending
+          return {
+            body: {
+              ok: written > 0,
+              written,
+              rejected: entries.length - written,
+              reasons,
+              ids,
+              restored,
+              pending,
+              stats: s.stats(),
+            },
+          }
         }),
       `${name}: route/import-apply`,
     )
 
     // --- 导出:把记忆落成一份能再导回来的 JSON ---
     //
-    // 格式刻意和 /import/preview 对齐(`{ entries: [{ text, category }] }`),
+    // 格式:`{ entries: [{ text, category, locked?, noInject? }] }` —— 和 /import/preview 对齐。
+    // 两个标记只在为真时出现,默认条目还是 `{ text, category }`;
     // 这样导出的文件直接粘回导入框就能还原。导出和导入各写一套格式的话,
     // 用户备份出来的东西过半年自己都读不回去了。
     ctx.effect(
@@ -1608,9 +1659,18 @@ export function apply(ctx, config) {
               const text = typeof row?.text === 'string' ? row.text.trim() : ''
               if (text === '' || seen.has(text)) continue
               seen.add(text)
-              entries.push({ text, category: s.cat(row.category) })
+              /** @type {{ text: string, category: string, locked?: boolean, noInject?: boolean }} */
+              const entry = { text, category: s.cat(row.category) }
+              // 条目标记只在为真时写出:默认条目仍是 `{ text, category }`,
+              // 带标记的导出再导回来能原样回到正式层。
+              if (row?.locked === true) entry.locked = true
+              if (row?.noInject === true) entry.noInject = true
+              entries.push(entry)
             }
           }
+
+          // 同一正文在多个来源出现时只留先出现的那条(顺序:正式 → 待整理 → 归档)。
+          // 带标记的正式条目排在最前,所以它的标记不会被后面的同名副本盖掉。
 
           if (scope === 'all') {
             push(s.listOrganized())
@@ -1656,6 +1716,35 @@ export function apply(ctx, config) {
   const frozenInjectedIds = new Map()
 
   /**
+   * 注入三处(首轮注入、增量提示、自动召回)共用的分类表与展示名。
+   *
+   * 不再写死内置 `CATEGORY_LABELS` —— 用户自定义的分类要拿表里的展示名,
+   * 分桶也按这份表走,否则自定义分类全被归一成 `other`。
+   *
+   * 开着 `allowNewCategories` 时,库里可能已经有表外的合法分类名(AI 自己
+   * 长出来的);这些名字也并进表里,展示名退回名字本身,保住各自的桶。
+   * 没开时表外旧名照旧归 `other`,和 store 的写入校验保持一致。
+   *
+   * @param {Array<object>} [rows] 这批要渲染的条目
+   * @returns {{ categories: Array<{ name: string, label: string }>, labels: Record<string, string> }}
+   */
+  function injectionTaxonomy(rows = []) {
+    const categories = normalizeCategoryList(cfg.categories)
+    /** @type {Record<string, string>} */
+    const labels = {}
+    for (const item of categories) labels[item.name] = item.label
+    if (cfg.allowNewCategories) {
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const found = sanitizeCategoryName(row?.category)
+        if (found === null || Object.prototype.hasOwnProperty.call(labels, found)) continue
+        labels[found] = CATEGORY_LABELS[found] || found
+        categories.push({ name: found, label: labels[found] })
+      }
+    }
+    return { categories, labels }
+  }
+
+  /**
    * 首轮注入正文。同一个会话算一次就不变 —— 这是前缀缓存能命中的前提。
    * @param {string|undefined} sessionId 会话 id
    * @returns {string} 注入文本(空串 = 不注入)
@@ -1671,9 +1760,11 @@ export function apply(ctx, config) {
       frozenInjectedIds.set(key, new Set())
       return ''
     }
+    const taxonomy = injectionTaxonomy(rows)
     const rendered = renderMemoryBlock(rows, {
       budgetChars: cfg.injectBudgetChars,
-      labels: CATEGORY_LABELS,
+      categories: taxonomy.categories,
+      labels: taxonomy.labels,
       excludedCategories: cfg.noInjectCategories,
     })
     // 已注入集合直接由渲染结果给出。**不要在这里另写一套裁剪逻辑**:
@@ -1768,7 +1859,8 @@ export function apply(ctx, config) {
           .filter((row) => Number(row.updatedAt || row.createdAt || 0) > watermark)
         if (fresh.length === 0) return decision
 
-        const text = renderHint(fresh, { labels: CATEGORY_LABELS, maxChars: MAX_HINT_CHARS })
+        const taxonomy = injectionTaxonomy(fresh)
+        const text = renderHint(fresh, { ...taxonomy, maxChars: MAX_HINT_CHARS })
         if (text === '') return decision
 
         hintWatermark.set(
@@ -1845,7 +1937,7 @@ export function apply(ctx, config) {
         })
         if (picked.rows.length === 0) return decision
 
-        const text = renderRecallBlock(picked.rows, { labels: CATEGORY_LABELS })
+        const text = renderRecallBlock(picked.rows, { labels: injectionTaxonomy(picked.rows).labels })
         if (text === '') return decision
 
         logger.info?.(`[${name}] 自动召回 ${picked.rows.length} 条(候选 ${picked.considered} 条)`)

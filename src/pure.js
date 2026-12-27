@@ -277,15 +277,52 @@ export function makeEntryId(now = Date.now(), rand = Math.random) {
 }
 
 /**
+ * 把传给渲染函数的分类表归一成「名字 + 展示名」清单。
+ *
+ * 没传或者传空就退回内置六类 —— 老调用点不传分类表时行为和以前一字不差。
+ * 展示名缺省用内置文案,再不行用分类名本身。
+ *
+ * @param {Array<{ name: string, label?: string }>|string[]|undefined} allowed 分类表
+ * @returns {Array<{ name: string, label: string }>} 归一后的分类表
+ */
+function resolveCategoryTable(allowed) {
+  const out = []
+  const seen = new Set()
+  if (Array.isArray(allowed)) {
+    for (const item of allowed) {
+      const raw = typeof item === 'string' ? item : item && typeof item.name === 'string' ? item.name : ''
+      const key = raw.trim().toLowerCase()
+      if (key === '' || seen.has(key)) continue
+      seen.add(key)
+      const label = typeof item === 'object' && item && typeof item.label === 'string' && item.label.trim() !== ''
+        ? item.label.trim()
+        : ''
+      out.push({ name: key, label: label || CATEGORY_LABELS[key] || key })
+    }
+  }
+  if (out.length === 0) {
+    for (const name of CATEGORIES) out.push({ name, label: CATEGORY_LABELS[name] || name })
+  }
+  // 兜底分类必须永远有落脚点,否则认不出的分类会无处可放
+  if (!seen.has(FALLBACK_CATEGORY)) out.push({ name: FALLBACK_CATEGORY, label: CATEGORY_LABELS[FALLBACK_CATEGORY] })
+  return out
+}
+
+/**
  * 按分类把条目分桶,桶内保持传入顺序(即写入顺序)。
+ *
  * @param {Array<{ category?: string, text?: string }>} rows 条目
+ * @param {Array<{ name: string }>|string[]} [allowed] 允许的分类表。
+ *   不传就用内置表。桶的顺序跟着分类表走。
  * @returns {Map<string, Array<object>>} 分类 → 条目
  */
-export function bucketByCategory(rows) {
+export function bucketByCategory(rows, allowed) {
+  const table = resolveCategoryTable(allowed)
   const out = new Map()
-  for (const cat of CATEGORIES) out.set(cat, [])
+  for (const cat of table) out.set(cat.name, [])
   for (const row of rows) {
-    const cat = normalizeCategory(row?.category)
+    const raw = typeof row?.category === 'string' ? row.category.trim().toLowerCase() : ''
+    const cat = out.has(raw) ? raw : FALLBACK_CATEGORY
     out.get(cat).push(row)
   }
   // 空桶不占位置,但保留顺序
@@ -306,12 +343,15 @@ export function bucketByCategory(rows) {
  * 算进去会让那句「还有 N 条没放进来」变成误导。
  *
  * @param {Array<{ id?: string, category?: string, text?: string, noInject?: boolean }>} rows 条目
- * @param {{ budgetChars?: number, labels?: Record<string, string>, excludedCategories?: Iterable<string> }} [options]
+ * @param {{ budgetChars?: number, labels?: Record<string, string>, categories?: Array<{ name: string, label?: string }>|string[], excludedCategories?: Iterable<string> }} [options]
+ *   传 `categories` 时按这份分类表分桶和取展示名(自定义分类不再被归到 other);
+ *   不传保持内置六类的旧行为。`labels` 优先于分类表里的展示名。
  * @returns {{ text: string, included: number, omitted: number, truncated: boolean, skipped: number, includedIds: string[] }}
  */
 export function renderMemoryBlock(rows, options = {}) {
   const budget = Math.max(200, Number(options.budgetChars) || 4000)
-  const labels = options.labels || CATEGORY_LABELS
+  const table = Array.isArray(options.categories) && options.categories.length > 0 ? resolveCategoryTable(options.categories) : null
+  const labels = options.labels || (table ? Object.fromEntries(table.map((c) => [c.name, c.label])) : CATEGORY_LABELS)
   // 分类级排除。用 Set 而不是数组,因为每次渲染都要查很多次。
   const excluded = options.excludedCategories instanceof Set
     ? options.excludedCategories
@@ -322,7 +362,7 @@ export function renderMemoryBlock(rows, options = {}) {
   const empty = { text: '', included: 0, omitted: 0, truncated: false, skipped: 0, includedIds: [] }
   if (valid.length === 0) return empty
 
-  const buckets = bucketByCategory(valid)
+  const buckets = bucketByCategory(valid, table || undefined)
   /** @type {string[]} */
   const parts = []
   /** @type {string[]} */
@@ -380,17 +420,20 @@ export function renderMemoryBlock(rows, options = {}) {
  * 生成「记忆有更新」的增量提示正文。
  * 只报条数和分类,不带正文——正文一旦进提示就会每轮重复计费。
  * @param {Array<{ category?: string }>} newRows 本轮新增
- * @param {{ labels?: Record<string, string>, maxChars?: number }} [options]
+ * @param {{ labels?: Record<string, string>, categories?: Array<{ name: string, label?: string }>|string[], maxChars?: number }} [options]
+ *   传 `categories` 时自定义分类按表里的展示名统计,不再被归到 other;
+ *   不传保持内置六类的旧行为。
  * @returns {string} 提示正文,没有新增时返回空串
  */
 export function renderHint(newRows, options = {}) {
   const rows = Array.isArray(newRows) ? newRows.filter(Boolean) : []
   if (rows.length === 0) return ''
-  const labels = options.labels || CATEGORY_LABELS
+  const table = Array.isArray(options.categories) && options.categories.length > 0 ? resolveCategoryTable(options.categories) : null
+  const labels = options.labels || (table ? Object.fromEntries(table.map((c) => [c.name, c.label])) : CATEGORY_LABELS)
   const maxChars = Math.max(20, Number(options.maxChars) || MAX_HINT_CHARS)
   const counts = new Map()
   for (const row of rows) {
-    const cat = normalizeCategory(row.category)
+    const cat = normalizeCategory(row.category, table || undefined)
     counts.set(cat, (counts.get(cat) || 0) + 1)
   }
   const detail = [...counts.entries()]

@@ -2880,3 +2880,182 @@ test('待整理页:编辑并保存会真发 /update', async () => {
   assert.equal(updates[0].id, 'r1')
   assert.equal(updates[0].text, '改过的流水')
 })
+
+// ---------- 导入:条目标记的展示 ----------
+
+/**
+ * 打开设置页 → 在导入框粘一份备份 → 点「读一下看看」进入预览。
+ * 返回请求记录和重新渲染函数,由用例继续断言徽章、点确认导入。
+ */
+async function startImport({ preview, apply, text: pasted = '{"entries":[]}' }) {
+  const seen = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        const base = await settingsReadResponse().json()
+        base.categories = [{ name: 'drink', label: '喝的' }, { name: 'other', label: '其它' }]
+        return jsonResponse(200, base)
+      }
+      if (url.includes('/import/preview')) {
+        seen.push({ url, body: JSON.parse(init.body) })
+        return jsonResponse(200, preview)
+      }
+      if (url.includes('/import/apply')) {
+        seen.push({ url, body: JSON.parse(init.body) })
+        return jsonResponse(200, apply)
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const area = find(tree, (n) => n.type === 'textarea' && n.props.placeholder === '一行一条,或空行分段,或者粘一整个 JSON')[0]
+  assert.ok(area, '要有粘贴框')
+  area.props.onChange({ target: { value: pasted } })
+  await new Promise((r) => setTimeout(r, 0))
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '读一下看看').props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  const render = () => React.render(section.Component({ close() {} }))
+  return { seen, render }
+}
+
+/** 预览里每条带正文框的卡片(排除最上面那个粘粘贴框的输入卡)。 */
+function reviewCards(tree) {
+  return find(
+    tree,
+    (n) =>
+      n.type === 'div' &&
+      n.props.className === 'gm-card' &&
+      find(n, (c) => c.type === 'textarea' && c.props.placeholder === undefined).length > 0,
+  )
+}
+
+test('导入预览:locked/noInject 条目各显示自己的徽章,无标记的旧条目不多徽章', async () => {
+  const preview = {
+    ok: true,
+    format: 'json',
+    dropped: 0,
+    entries: [
+      { text: '既锁又不注入的一条', category: 'drink', locked: true, noInject: true },
+      { text: '只锁的一条', category: 'drink', locked: true },
+      { text: '只不注入的一条', category: 'other', noInject: true },
+      { text: '旧格式没标记的一条', category: 'other' },
+    ],
+  }
+  const { seen, render } = await startImport({
+    preview,
+    apply: { ok: true, written: 2, rejected: 2, restored: 2, pending: 0, reasons: { duplicate: 1, 'too-long': 1 } },
+  })
+
+  const tree = render()
+  const cards = reviewCards(tree)
+  assert.equal(cards.length, 4, '预览四条各一张卡片')
+  const badgesOf = (card) => find(card, (n) => n.type === 'span' && typeof n.props.className === 'string' && n.props.className.includes('gm-badge')).map((n) => textOf(n))
+  assert.equal(find(cards[0], (c) => c.type === 'textarea')[0].props.value, '既锁又不注入的一条')
+  assert.deepEqual(badgesOf(cards[0]), ['已锁定', '不注入'], '两个标记都有的两个徽章都要在')
+  assert.deepEqual(badgesOf(cards[1]), ['已锁定'])
+  assert.deepEqual(badgesOf(cards[2]), ['不注入'])
+  assert.deepEqual(badgesOf(cards[3]), [], '旧格式不带标记,不该凭空多出徽章')
+  // 徽章就是那两处可见文案,不是把整张卡都染成徽章
+  assert.equal(textOf(find(cards[0], (n) => n.props.className === 'gm-badge locked')[0]), '已锁定')
+  // 「已锁定」徽章沿用锁定样式类,和条目卡一致
+  assert.equal(find(cards[1], (n) => n.props.className === 'gm-badge locked').length, 1)
+  assert.equal(find(cards[1], (n) => n.props.className === 'gm-badge').length, 0, '只锁不注入的不能多一个不注入徽章')
+  // 分类下拉里用当前配置的展示名
+  const options = find(cards[0], (n) => n.type === 'option').map((n) => textOf(n))
+  assert.ok(options.includes('喝的'), '预览的分类选项要显示配置里的展示名')
+  assert.equal(find(cards[0], (n) => n.type === 'select')[0].props.value, 'drink', '自定义分类原样选中')
+
+  // 确认导入:四个标记都原样发给后端,一个不丢
+  await buttonByText(tree, '导入这 4 条').props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+  const applies = seen.filter((s) => s.url.includes('/import/apply'))
+  assert.equal(applies.length, 1)
+  assert.deepEqual(applies[0].body.entries, preview.entries, 'apply 请求体里的标记必须和预览一模一样')
+
+  const done = textOf(render())
+  assert.ok(
+    done.includes('已导入 2 条(其中 2 条回到正式区),2 条被跳过(重复或过长)。'),
+    `要用回正式区的说法并报出跳过数:${done}`,
+  )
+})
+
+test('导入完成提示:全回正式区 / 回正式区+待整理 / 全进待整理 各有说法', async () => {
+  const cases = [
+    {
+      apply: { ok: true, written: 2, rejected: 0, restored: 2, pending: 0 },
+      note: '已导入 2 条,其中 2 条带着原来的标记回到正式区。',
+    },
+    {
+      apply: { ok: true, written: 3, rejected: 0, restored: 1, pending: 2 },
+      note: '已导入 3 条:1 条回到正式区,2 条进待整理区。',
+    },
+    {
+      apply: { ok: true, written: 4, rejected: 1, restored: 1, pending: 2 },
+      note: '已导入 4 条(1 条回到正式区,2 条进待整理区),1 条被跳过(重复或过长)。',
+    },
+    {
+      apply: { ok: true, written: 2, rejected: 0, restored: 0, pending: 2 },
+      note: '已导入 2 条到待整理区。',
+    },
+    {
+      apply: { ok: true, written: 2, rejected: 1, restored: 0, pending: 2 },
+      note: '已导入 2 条,1 条被跳过(重复或过长)。',
+    },
+  ]
+  for (const { apply, note } of cases) {
+    const { seen, render } = await startImport({
+      preview: { ok: true, format: 'json', dropped: 0, entries: [{ text: '一条备份', category: 'other', locked: true }] },
+      apply,
+    })
+    let tree = render()
+    await buttonByText(tree, '导入这 1 条').props.onClick()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(seen.filter((s) => s.url.includes('/import/apply')).length, 1)
+    const done = textOf(render())
+    assert.ok(done.includes(note), `期望提示「${note}」,实际:${done}`)
+    assert.ok(!done.includes('导入失败'), '成功导入不该显示失败')
+  }
+})
+
+test('导入完成提示:旧服务端不回 restored/pending 时仍用原来的说法', async () => {
+  for (const { apply, note } of [
+    { apply: { ok: true, written: 2, rejected: 0 }, note: '已导入 2 条到待整理区。' },
+    { apply: { ok: true, written: 1, rejected: 2 }, note: '已导入 1 条,2 条被跳过(重复或过长)。' },
+  ]) {
+    const { render } = await startImport({
+      preview: { ok: true, format: 'text', dropped: 0, entries: [{ text: '旧记忆一', category: 'other' }] },
+      apply,
+    })
+    const tree = render()
+    await buttonByText(tree, '导入这 1 条').props.onClick()
+    await new Promise((r) => setTimeout(r, 20))
+    const done = textOf(render())
+    assert.ok(done.includes(note), `期望旧文案「${note}」,实际:${done}`)
+  }
+})
+
+test('导入:后端回 ok:false 时不显示导入成功,预览条目留着可以重试', async () => {
+  const { seen, render } = await startImport({
+    preview: { ok: true, format: 'json', dropped: 0, entries: [{ text: '带密钥的', category: 'other', locked: true }] },
+    apply: { ok: false, written: 0, rejected: 1, restored: 0, pending: 0, error: 'all-rejected', message: '这批一条都没写进去' },
+  })
+  let tree = render()
+  await buttonByText(tree, '导入这 1 条').props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(seen.filter((s) => s.url.includes('/import/apply')).length, 1)
+  tree = render()
+  const shown = textOf(tree)
+  assert.ok(shown.includes('导入失败:这批一条都没写进去'), `失败要说原因:${shown}`)
+  assert.ok(!shown.includes('已导入'), '失败不能显示成导入成功')
+  assert.equal(find(tree, (n) => n.type === 'textarea' && n.props.value === '带密钥的').length, 1, '条目还在,可以删掉重试')
+  assert.equal(buttonByText(tree, '导入这 1 条') !== undefined, true, '还能再点一次')
+})

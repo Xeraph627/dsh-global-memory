@@ -773,3 +773,224 @@ test('recallIgnoredEntries 关闭不影响正常条目召回', async () => {
   const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
   assert.equal(injected.length, 1, '没标 noInject 的条目照常召回')
 })
+
+// ---------- 自定义分类表进注入三处(0.3.2) ----------
+
+const CUSTOM_CATEGORIES = [
+  { name: 'food', label: '吃的' },
+  { name: 'rule', label: '规矩' },
+  { name: 'other', label: '其它' },
+]
+
+test('首轮注入按当前配置的分类表显示自定义分类名,不再掉进其它', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { injectBudgetChars: 20000, categories: CUSTOM_CATEGORIES })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '主人最爱大白饭', 'food', { id: 'f1' })
+  seedOrganized(h, '别叫胖', 'rule', { id: 'r1' })
+
+  const text = await assembleText(h)
+  assert.ok(text.includes('【吃的】'), `自定义分类要用配置里的展示名: ${text}`)
+  assert.ok(text.includes('【规矩】'), text)
+  assert.ok(!text.includes('【其它】'), '自定义分类不该被归到 other')
+  assert.ok(!text.includes('【关于用户】'), '不传内置表时不该冒出内置分类标题')
+})
+
+test('增量提示按当前配置的分类表报自定义分类名', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { hintEnabled: true, categories: CUSTOM_CATEGORIES })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '老的一条记忆', 'food', { id: 'old', createdAt: 1000, updatedAt: 1000 })
+  const hint = listenerOf(h.listeners, 'agent/pre-step')[0].handler
+  const run = (turn) =>
+    hint({ agent: { session: { id: 'sh' } }, turn, step: 1, signal: { aborted: false } }, async () => ({ kind: 'proceed', messages: [] }))
+
+  assert.equal((await run(1)).messages.length, 0, '老记忆不重报')
+
+  seedOrganized(h, '新整理进来的吃的记忆', 'food', { id: 'fresh', createdAt: 2000, updatedAt: 2000 })
+  const second = await run(2)
+  assert.equal(second.messages.length, 1)
+  const text = second.messages[0].content[0].text
+  assert.ok(text.includes('吃的 ×1'), `增量提示要用自定义展示名: ${text}`)
+  assert.ok(!text.includes('其它 ×1'), `不该被算进 other: ${text}`)
+})
+
+test('自动召回按当前配置的分类表显示自定义分类名', async () => {
+  const h = makeCtx()
+  // 预算设小,让 food 那条装不进首轮,留给自动召回补
+  plugin.apply(h.ctx, {
+    autoRecall: true,
+    injectBudgetChars: 120,
+    categories: [{ name: 'rule', label: '规矩' }, { name: 'food', label: '吃的' }, { name: 'other', label: '其它' }],
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'rule', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'food', { id: 'target' })
+
+  const section = await assembleText(h, 'recall-session')
+  assert.ok(!section.includes('meme_update'), '前提:target 没进首轮注入')
+
+  const out = await runRecall(h, { messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1)
+  const text = injected[0].content[0].text
+  assert.ok(text.includes('[吃的] '), `召回要带自定义分类的展示名: ${text}`)
+  assert.ok(!text.includes('[food] '), '展示名不是原始分类名')
+})
+
+test('allowNewCategories 开着时,表外但合法的分类在首轮注入保住自己的桶和名字', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {
+    injectBudgetChars: 20000,
+    categories: [{ name: 'other', label: '其它' }],
+    allowNewCategories: true,
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '主人爱喝豆浆', 'drink', { id: 'd1' })
+  seedOrganized(h, '主人爱喝汽水', 'drink', { id: 'd2' })
+
+  const section = await assembleText(h, 'newcat-session')
+  assert.ok(section.includes('【drink】'), `表外分类要用自己的名字当标题: ${section}`)
+  assert.ok(!section.includes('【其它】'), `开着 allowNewCategories 时不该被归 other: ${section}`)
+  // 同桶两条归在一起,不拆成两段
+  assert.equal((section.match(/【drink】/g) || []).length, 1, section)
+})
+
+test('allowNewCategories 开着时,增量提示对表外合法分类报它自己的名字', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {
+    hintEnabled: true,
+    categories: [{ name: 'other', label: '其它' }],
+    allowNewCategories: true,
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '老的一条记忆', 'drink', { id: 'old-d', createdAt: 1000, updatedAt: 1000 })
+  const hint = listenerOf(h.listeners, 'agent/pre-step')[0].handler
+  const run = (turn) =>
+    hint(
+      { agent: { session: { id: 'newcat-hint' } }, turn, step: 1, signal: { aborted: false } },
+      async () => ({ kind: 'proceed', messages: [] }),
+    )
+
+  assert.equal((await run(1)).messages.length, 0, '老记忆不重报')
+
+  seedOrganized(h, '新的一条饮料记忆', 'drink', { id: 'fresh-d', createdAt: 2000, updatedAt: 2000 })
+  const second = await run(2)
+  assert.equal(second.messages.length, 1)
+  const text = second.messages[0].content[0].text
+  assert.ok(text.includes('drink ×1'), `增量提示要用表外分类自己的名字: ${text}`)
+  assert.ok(!text.includes('其它 ×1'), `不该被合并进 other: ${text}`)
+})
+
+test('allowNewCategories 开着时,自动召回对表外合法分类用自己的名字打标签', async () => {
+  const h = makeCtx()
+  // 分类表里只有 other(filler 用它先吃光预算),drink 是表外合法分类;
+  // 桶顺序 other 在前,所以 target 装不进首轮,留给自动召回补。
+  plugin.apply(h.ctx, {
+    autoRecall: true,
+    injectBudgetChars: 120,
+    categories: [{ name: 'other', label: '其它' }],
+    allowNewCategories: true,
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'other', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'drink', { id: 'target' })
+
+  const section = await assembleText(h, 'newcat-recall-session')
+  assert.ok(!section.includes('meme_update'), '前提:target 没进首轮注入')
+
+  const out = await runRecall(h, { session: 'newcat-recall-session', messages: [userMessage('图库怎么维护')] })
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1)
+  const text = injected[0].content[0].text
+  assert.ok(text.includes('[drink] '), `召回要带表外分类自己的名字: ${text}`)
+  assert.ok(text.includes('meme_update'), text)
+})
+
+test('运行时改了分类表:已冻结的首轮注入不变,新会话、新提示立刻用新展示名', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {
+    hintEnabled: true,
+    injectBudgetChars: 20000,
+    categories: [{ name: 'food', label: '吃的' }],
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, '主人爱吃大白饭', 'food', { id: 'f1', createdAt: 1000, updatedAt: 1000 })
+
+  // 旧会话先算一次首轮注入,文本被冻结
+  const first = await assembleText(h, 'old-session')
+  assert.ok(first.includes('【吃的】'), first)
+
+  // 模拟设置页在运行时改写分类表:假 settings 的 describe 返回新值。
+  let current = { hintEnabled: true, injectBudgetChars: 20000, categories: [{ name: 'food', label: '吃的' }] }
+  const fakeSettings = {
+    describe: () => [{ ns: 'global-memory', value: current }],
+  }
+  const fakeWebServer = {
+    register({ path, handler }) {
+      baseRoutes.set(path, handler)
+      return () => baseRoutes.delete(path)
+    },
+  }
+  const baseRoutes = new Map()
+  h.ctx.get = (key) => (key === 'settings' ? fakeSettings : key === 'webServer' ? fakeWebServer : undefined)
+  // 走插件注册的 webServer 子插件,把路由挂到假 webServer 上(effect 立即执行)
+  assert.equal(h.injected.length, 1, '应声明一个等 webServer 的子插件')
+  h.injected[0].cb({
+    ...h.ctx,
+    webServer: fakeWebServer,
+    effect(fn) {
+      fn()
+      return () => {}
+    },
+  })
+  assert.ok(baseRoutes.has('/dsh-global-memory-api/settings/read'), '设置路由应已挂上')
+
+  // 改写后的配置,借 /settings/read 触发 refreshConfig
+  current = { hintEnabled: true, injectBudgetChars: 20000, categories: [{ name: 'food', label: '伙食' }] }
+  const res = {
+    status: 200,
+    headers: {},
+    body: '',
+    writeHead(s) {
+      this.status = s
+    },
+    end(t) {
+      this.body = String(t)
+    },
+  }
+  await baseRoutes.get('/dsh-global-memory-api/settings/read')({ method: 'GET', url: '/dsh-global-memory-api/settings/read', socket: {} }, res)
+  assert.equal(res.status, 200)
+  assert.ok(JSON.parse(res.body).categories.some((c) => c.label === '伙食'), '刷新后运行时配置应已换新')
+
+  // 同一旧会话:已冻结的首轮注入字节不变
+  const again = await assembleText(h, 'old-session')
+  assert.equal(again, first, '已冻结的首轮注入不该因改配置而变')
+
+  // 新会话:立刻用新展示名
+  const fresh = await assembleText(h, 'new-session')
+  assert.ok(fresh.includes('【伙食】'), `新会话要用新展示名: ${fresh}`)
+  assert.ok(!fresh.includes('【吃的】'), `新会话不该再用旧展示名: ${fresh}`)
+
+  // 新提示:增量提示也立刻用新展示名
+  const hint = listenerOf(h.listeners, 'agent/pre-step')[0].handler
+  const run = (turn) =>
+    hint(
+      { agent: { session: { id: 'hint-after-change' } }, turn, step: 1, signal: { aborted: false } },
+      async () => ({ kind: 'proceed', messages: [] }),
+    )
+  assert.equal((await run(1)).messages.length, 0, '老条目不该重报')
+  seedOrganized(h, '新加的一条', 'food', { id: 'f2', createdAt: 2000, updatedAt: 2000 })
+  const second = await run(2)
+  assert.equal(second.messages.length, 1)
+  const hintText = second.messages[0].content[0].text
+  assert.ok(hintText.includes('伙食 ×1'), `新提示要用新展示名: ${hintText}`)
+  assert.ok(!hintText.includes('吃的 ×1'), hintText)
+})

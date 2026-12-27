@@ -216,6 +216,7 @@ async function boot({
   return {
     routes,
     tools,
+    tables,
     llmCalls,
     mutateCalls,
     /** 当前假 settings 里的值,断言写完之后用 */
@@ -1690,4 +1691,470 @@ test('/update 正文不合法时是 409,不是 404', async () => {
   })
   assert.equal(out.status, 409)
   assert.equal(JSON.parse(out.text).error, 'empty')
+})
+// ---------- 导出/导入保留条目标记 ----------
+
+/** POST /export,把返回的 text 再 JSON.parse 成 entries。 */
+async function exportEntries(routes, body = {}) {
+  const out = await call(routes, '/dsh-global-memory-api/export', { method: 'POST', body })
+  assert.equal(out.status, 200, out.text)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+  return { payload, entries: JSON.parse(payload.text).entries }
+}
+
+/** POST /import/preview,返回整个响应体(含 entries/dropped/format)。 */
+async function previewText(routes, text) {
+  const out = await call(routes, '/dsh-global-memory-api/import/preview', {
+    method: 'POST',
+    body: { text },
+  })
+  assert.equal(out.status, 200, out.text)
+  return JSON.parse(out.text)
+}
+
+/** POST /import/apply,返回整个响应体。 */
+async function applyEntries(routes, entries) {
+  const out = await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries },
+  })
+  return { status: out.status, body: JSON.parse(out.text) }
+}
+
+/** 读某层的全部行。 */
+async function listRows(routes, scope) {
+  return JSON.parse((await call(routes, `/dsh-global-memory-api/list?scope=${scope}`)).text).rows
+}
+
+test('/export 只在标记为真时写出 locked/noInject,默认条目还是 {text,category}', async () => {
+  const { routes } = await boot()
+  // 三种来源:普通写入(无标记)、/remember(locked:true)、再给一条补 noInject。
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '普通无标记的一条', category: 'fact' }, { text: '只锁了一条', category: 'user', locked: true }, { text: '只不注入的一条', category: 'rule', noInject: true }, { text: '两个都有的一条', category: 'project', locked: true, noInject: true }] },
+  })
+  await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '点记住的一条', sessionId: 's1', messageId: 'm1' },
+  })
+
+  // 默认只导正式层:无标记的那条进了待整理区,要 scope=all 才带上
+  const { entries } = await exportEntries(routes, { scope: 'all' })
+  const byText = new Map(entries.map((e) => [e.text, e]))
+  assert.equal(entries.length, 5)
+  assert.deepEqual(byText.get('普通无标记的一条'), { text: '普通无标记的一条', category: 'fact' }, '没标记的条目形状不变')
+  assert.deepEqual(byText.get('只锁了一条'), { text: '只锁了一条', category: 'user', locked: true })
+  assert.deepEqual(byText.get('只不注入的一条'), { text: '只不注入的一条', category: 'rule', noInject: true })
+  assert.deepEqual(byText.get('两个都有的一条'), { text: '两个都有的一条', category: 'project', locked: true, noInject: true })
+  assert.deepEqual(byText.get('点记住的一条'), { text: '点记住的一条', category: 'other', locked: true })
+  // 字段只在 true 时出现,不写 locked:false / noInject:false
+  assert.ok(!('noInject' in byText.get('只锁了一条')), '只锁的条目不该多出 noInject 键')
+  assert.ok(!('locked' in byText.get('只不注入的一条')), '只不注入的条目不该多出 locked 键')
+  // 反查:列表里的标记从哪来
+  const organized = await listRows(routes, 'organized')
+  assert.equal(organized.length, 4, '带标记的四条都回正式层,普通旧格式才进待整理')
+  const raw = await listRows(routes, 'raw')
+  assert.deepEqual(raw.map((r) => r.text), ['普通无标记的一条'])
+
+  const onlyOrg = await exportEntries(routes)
+  assert.equal(onlyOrg.entries.length, 4, '默认导出只有正式层四条')
+  assert.ok(!onlyOrg.entries.some((e) => e.text === '普通无标记的一条'))
+})
+
+test('/export 的 locked/noInject 严格按 true 判:false 和真值字符串不算', async () => {
+  const { routes, tables } = await boot()
+  // 正常路径:锁了又解开,导出不该再带这个键。
+  const remembered = await call(routes, '/dsh-global-memory-api/remember', {
+    method: 'POST',
+    body: { text: '锁了又解开', category: 'fact', sessionId: 's1', messageId: 'm1' },
+  })
+  const id = JSON.parse(remembered.text).id
+  await call(routes, '/dsh-global-memory-api/update', { method: 'POST', body: { id, locked: false, noInject: false } })
+  const { entries } = await exportEntries(routes)
+  const out = entries.find((e) => e.text === '锁了又解开')
+  assert.deepEqual(out, { text: '锁了又解开', category: 'fact' }, '解开的条目导出不该带 locked/noInject')
+
+  // 旧数据/手改数据里的非 true 值:导出只认严格 true,不能把它们写出成真标记。
+  const rows = [...tables.organized.entries()].map(([, v]) => v)
+  for (const row of rows) {
+    row.locked = row.locked === true ? 'true' : false
+    row.noInject = 1
+    tables.organized.put(row.id, row)
+  }
+  const { entries: again } = await exportEntries(routes)
+  assert.deepEqual(again, [{ text: '锁了又解开', category: 'fact' }], '非 true 的标记不出现在导出里')
+})
+
+test('导出的条目原样导回:带标记的回正式层并保留标记,无标记的仍进待整理区', async () => {
+  const { routes } = await boot()
+  await seedOrganized(routes, [
+    { text: '平时写的一条', category: 'fact' },
+    { text: '只锁的', category: 'fact' },
+    { text: '只禁注入的', category: 'fact' },
+    { text: '既锁又禁注入的', category: 'fact' },
+  ])
+  // 用 /update 在正式层上打标记
+  const rows = await listRows(routes, 'organized')
+  const byText = new Map(rows.map((r) => [r.text, r]))
+  await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: byText.get('只锁的').id, locked: true },
+  })
+  await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: byText.get('只禁注入的').id, noInject: true, locked: false },
+  })
+  await call(routes, '/dsh-global-memory-api/update', {
+    method: 'POST',
+    body: { id: byText.get('既锁又禁注入的').id, locked: true, noInject: true },
+  })
+
+  const { payload, entries } = await exportEntries(routes)
+  assert.equal(payload.count, 4)
+  const exported = Object.fromEntries(entries.map((e) => [e.text, e]))
+  assert.deepEqual(exported['平时写的一条'], { text: '平时写的一条', category: 'fact' })
+  assert.deepEqual(exported['只锁的'], { text: '只锁的', category: 'fact', locked: true })
+  assert.deepEqual(exported['只禁注入的'], { text: '只禁注入的', category: 'fact', noInject: true })
+  assert.deepEqual(exported['既锁又禁注入的'], { text: '既锁又禁注入的', category: 'fact', locked: true, noInject: true })
+
+  // 导进一个全新的库
+  const other = await boot()
+  const preview = await previewText(other.routes, payload.text)
+  assert.equal(preview.ok, true, '自家导出一眼能识别')
+  assert.equal(preview.entries.length, 4)
+  const pv = Object.fromEntries(preview.entries.map((e) => [e.text, e]))
+  assert.equal(pv['只锁的'].locked, true)
+  assert.equal(pv['只锁的'].noInject, undefined)
+  assert.equal(pv['只禁注入的'].locked, undefined)
+  assert.equal(pv['只禁注入的'].noInject, true)
+  assert.equal(pv['既锁又禁注入的'].locked, true)
+  assert.equal(pv['既锁又禁注入的'].noInject, true)
+  assert.equal(pv['平时写的一条'].locked, undefined)
+  assert.equal(pv['平时写的一条'].noInject, undefined)
+
+  const applied = await applyEntries(other.routes, preview.entries)
+  assert.equal(applied.status, 200)
+  assert.equal(applied.body.ok, true)
+  assert.equal(applied.body.written, 4)
+  assert.equal(applied.body.restored, 3, '三条带标记的回正式层')
+  assert.equal(applied.body.pending, 1, '无标记的一条还是待整理')
+  assert.equal(applied.body.rejected, 0)
+  assert.deepEqual(applied.body.reasons, {})
+  assert.equal(applied.body.ids.length, 4, '每条成功落盘的 id 都要返回')
+  assert.equal(applied.body.stats.organizedCount, 3)
+  assert.equal(applied.body.stats.rawCount, 1)
+
+  const organized = await listRows(other.routes, 'organized')
+  const org = new Map(organized.map((r) => [r.text, r]))
+  assert.equal(org.get('只锁的').locked, true)
+  assert.equal(org.get('只锁的').noInject, undefined)
+  assert.equal(org.get('只禁注入的').noInject, true)
+  assert.equal(org.get('只禁注入的').locked, undefined, '只禁注入的条目不该顺手被锁')
+  assert.equal(org.get('既锁又禁注入的').locked, true)
+  assert.equal(org.get('既锁又禁注入的').noInject, true)
+  assert.equal(org.get('只锁的').origin, 'import')
+  assert.equal(org.get('只禁注入的').category, 'fact')
+  assert.ok(!org.has('平时写的一条'), '无标记的不该出现在正式层')
+  const raw = await listRows(other.routes, 'raw')
+  assert.deepEqual(raw.map((r) => r.text), ['平时写的一条'])
+  assert.equal(raw[0].origin, 'import')
+  assert.equal(raw[0].locked, undefined)
+  assert.equal(raw[0].noInject, undefined)
+  // 四个返回的 id 都真实落盘了
+  const allIds = new Set([...organized.map((r) => r.id), ...raw.map((r) => r.id)])
+  for (const id of applied.body.ids) assert.ok(allIds.has(id), `ids 里的 ${id} 应在库里`)
+
+  // 再导出一次,格式和标记应与第一次完全一致
+  const again = await exportEntries(other.routes, { scope: 'all' })
+  assert.deepEqual(
+    [...again.entries].sort((a, b) => a.text.localeCompare(b.text)),
+    [...entries].sort((a, b) => a.text.localeCompare(b.text)),
+    '备份 → 还原 → 再备份,内容不该走样',
+  )
+})
+
+test('旧格式导出(没有标记)导入照旧全部进待整理区,行为不变', async () => {
+  const { routes } = await boot()
+  const legacy = JSON.stringify({ entries: [{ text: '旧备份甲', category: 'fact' }, { text: '旧备份乙', category: 'user' }] })
+  const preview = await previewText(routes, legacy)
+  assert.equal(preview.ok, true)
+  assert.equal(preview.entries.length, 2)
+  assert.ok(preview.entries.every((e) => !('locked' in e) && !('noInject' in e)))
+
+  const applied = await applyEntries(routes, preview.entries)
+  assert.equal(applied.status, 200)
+  assert.equal(applied.body.ok, true)
+  assert.equal(applied.body.written, 2)
+  assert.equal(applied.body.restored, 0, '没有标记就没有回正式层的')
+  assert.equal(applied.body.pending, 2)
+  assert.equal(applied.body.rejected, 0)
+  assert.deepEqual((await listRows(routes, 'organized')).length, 0)
+  assert.equal((await listRows(routes, 'raw')).length, 2)
+})
+
+test('/import/preview 只把严格 true 的 locked/noInject 认作标记,其余值不带进来', async () => {
+  const { routes } = await boot()
+  const text = JSON.stringify({
+    entries: [
+      { text: '两个标记都真', category: 'fact', locked: true, noInject: true },
+      { text: '假标记和字符串', category: 'fact', locked: 'true', noInject: 1 },
+      { text: '显式 false', category: 'fact', locked: false, noInject: false },
+      { text: '只带 locked', category: 'user', locked: true },
+    ],
+  })
+  const preview = await previewText(routes, text)
+  assert.equal(preview.ok, true)
+  const pv = Object.fromEntries(preview.entries.map((e) => [e.text, e]))
+  const first = pv['两个标记都真']
+  assert.equal(first.locked, true)
+  assert.equal(first.noInject, true)
+  const second = pv['假标记和字符串']
+  assert.ok(second.locked === undefined && second.noInject === undefined, '非 true 的标记不能当成真标记传下去')
+  const third = pv['显式 false']
+  assert.ok(third.locked === undefined && third.noInject === undefined)
+  const fourth = pv['只带 locked']
+  assert.equal(fourth.locked, true)
+  assert.equal(fourth.noInject, undefined)
+
+  const applied = await applyEntries(routes, preview.entries)
+  assert.equal(applied.status, 200)
+  assert.equal(applied.body.written, 4)
+  assert.equal(applied.body.restored, 2, '只有严格 true 的两条回正式层')
+  assert.equal(applied.body.pending, 2)
+  const organized = await listRows(routes, 'organized')
+  const org = new Map(organized.map((r) => [r.text, r]))
+  assert.equal(org.get('两个标记都真').locked, true)
+  assert.equal(org.get('两个标记都真').noInject, true)
+  assert.equal(org.get('只带 locked').locked, true)
+  assert.equal(org.get('只带 locked').noInject, undefined)
+  const raw = await listRows(routes, 'raw')
+  assert.deepEqual(raw.map((r) => r.text).sort(), ['假标记和字符串', '显式 false'].sort())
+  for (const r of raw) assert.ok(r.locked === undefined && r.noInject === undefined, '待整理区不认标记')
+})
+
+test('/import/apply 一批里好坏混着:坏条目单条计入 rejected,好条目照常落盘且计数分得清', async () => {
+  const { routes } = await boot()
+  // 先放一条已存在的正式条目,再导一份和它重复的带标记条目
+  await seedOrganized(routes, [{ text: '已经有的正式条目', category: 'fact' }])
+
+  const res = await applyEntries(routes, [
+    { text: '已锁定要还原的', category: 'fact', locked: true },
+    { text: '已经有的正式条目', category: 'fact', locked: true }, // duplicate → organized 拒绝
+    { text: '已经有的正式条目', category: 'fact' }, // 无标记 → raw,不查正式层的重 → 可以进
+    { text: '带密钥 sk-abcdefghijklmnopqrstuvwxyz012345', category: 'fact', locked: true }, // secret
+    { text: 'x'.repeat(2001), category: 'fact', noInject: true }, // too-long
+    { text: '   ', category: 'fact', locked: true }, // empty
+    { text: '普通的新条目', category: 'user' }, // raw ok
+  ])
+  assert.equal(res.status, 200)
+  const body = res.body
+  assert.equal(body.ok, true, '有一条成功就 ok')
+  assert.equal(body.written, 3, '1 条正式 + 2 条流水')
+  assert.equal(body.restored, 1)
+  assert.equal(body.pending, 2)
+  assert.equal(body.rejected, 4)
+  assert.equal(body.reasons.duplicate, 1)
+  assert.equal(body.reasons.secret, 1)
+  assert.equal(body.reasons['too-long'], 1)
+  assert.equal(body.reasons.empty, 1)
+  assert.equal(body.ids.length, 3)
+  assert.equal(body.stats.organizedCount, 2, '原有 1 + 还原 1')
+  assert.equal(body.stats.rawCount, 2)
+
+  const organized = await listRows(routes, 'organized')
+  const org = new Map(organized.map((r) => [r.text, r]))
+  assert.equal(org.get('已锁定要还原的').locked, true)
+  assert.equal(org.get('已锁定要还原的').origin, 'import')
+  assert.equal(org.get('已经有的正式条目').locked, undefined, '重复的那条带标记也不该覆盖原件')
+  const raw = await listRows(routes, 'raw')
+  assert.deepEqual(raw.map((r) => r.text).sort(), ['已经有的正式条目', '普通的新条目'].sort())
+  assert.equal(raw[0].origin, 'import')
+})
+
+test('/import/apply 全被拒时 ok:false 且什么都不写', async () => {
+  const { routes } = await boot()
+  const res = await applyEntries(routes, [
+    { text: 'key: sk-abcdefghijklmnopqrstuvwxyz012345', category: 'fact', locked: true },
+    { text: '   ', category: 'fact' },
+  ])
+  assert.equal(res.status, 200)
+  assert.equal(res.body.ok, false)
+  assert.equal(res.body.written, 0)
+  assert.equal(res.body.restored, 0)
+  assert.equal(res.body.pending, 0)
+  assert.equal(res.body.rejected, 2)
+  assert.equal(res.body.reasons.secret, 1)
+  assert.equal(res.body.reasons.empty, 1)
+  assert.deepEqual(res.body.ids, [])
+  assert.equal((await listRows(routes, 'organized')).length, 0)
+  assert.equal((await listRows(routes, 'raw')).length, 0)
+})
+
+test('scope=all 与 includeArchive 导出时也保留条目标记', async () => {
+  const { routes } = await boot()
+  // organized: 一条带 locked+noInject;raw: 一条流水;archive: 一条带标记的归档
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: {
+      entries: [
+        { text: '正式带标记的', category: 'user', locked: true, noInject: true },
+        { text: '归档带标记的', category: 'rule', locked: true },
+      ],
+    },
+  })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '一条流水', category: 'fact', locked: true, noInject: true }, { text: '一条普通流水', category: 'fact' }] },
+  })
+  const org = await listRows(routes, 'organized')
+  assert.equal(org.length, 3, '带标记的正式条目 + 带标记却写成流水的,都回正式层')
+  const stray = org.find((r) => r.text === '一条流水')
+  assert.equal(stray.locked, true, '带标记的条目进正式层并保留标记')
+  assert.equal(stray.noInject, true)
+  const archivedId = org.find((r) => r.text === '归档带标记的').id
+  await call(routes, '/dsh-global-memory-api/archive', { method: 'POST', body: { id: archivedId } })
+  assert.equal((await listRows(routes, 'archive')).length, 1)
+  const rawRows = await listRows(routes, 'raw')
+  assert.deepEqual(rawRows.map((r) => r.text), ['一条普通流水'])
+
+  // 默认 organized:不带流水、不带归档
+  const base = await exportEntries(routes, { scope: 'raw' })
+  assert.deepEqual(base.entries, [{ text: '一条普通流水', category: 'fact' }], '普通流水导出不带任何标记')
+
+  // scope=all:普通流水没有标记;带标记的条目落在正式层,原样带着标记
+  const all = await exportEntries(routes, { scope: 'all' })
+  const allMap = new Map(all.entries.map((e) => [e.text, e]))
+  assert.equal(allMap.get('正式带标记的').locked, true)
+  assert.equal(allMap.get('正式带标记的').noInject, true)
+  assert.deepEqual(allMap.get('一条流水'), { text: '一条流水', category: 'fact', locked: true, noInject: true }, '带标记的条目导出要保住标记')
+  assert.deepEqual(allMap.get('一条普通流水'), { text: '一条普通流水', category: 'fact' }, '普通流水不带标记')
+  assert.ok(!allMap.has('归档带标记的'), '没要归档就不带')
+
+  // includeArchive:归档里的正式条目带着自己的标记出来
+  const arc = await exportEntries(routes, { includeArchive: true })
+  const arcMap = new Map(arc.entries.map((e) => [e.text, e]))
+  assert.deepEqual(arcMap.get('归档带标记的'), { text: '归档带标记的', category: 'rule', locked: true })
+
+  // 全部都要
+  const everything = await exportEntries(routes, { scope: 'all', includeArchive: true })
+  assert.equal(everything.entries.length, 4)
+  assert.equal(everything.payload.includeArchive, true)
+  assert.equal(everything.payload.scope, 'all')
+  const ev = new Map(everything.entries.map((e) => [e.text, e]))
+  assert.equal(ev.get('归档带标记的').locked, true)
+  assert.equal(ev.get('正式带标记的').noInject, true)
+  assert.equal(ev.get('一条普通流水').locked, undefined)
+  assert.equal(ev.get('一条流水').locked, true)
+})
+
+test('同一正文在多层出现时导出只留先出现的:带标记的正式条目优先,不被流水副本盖掉', async () => {
+  const { routes } = await boot()
+  // 先放一条无标记的同正文流水,再放一条带标记的正式条目(反过来也行,顺序按层)
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '同名正文', category: 'fact' }] },
+  })
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '同名正文', category: 'fact', locked: true, noInject: true }] },
+  })
+  assert.equal((await listRows(routes, 'raw')).length, 1)
+  assert.equal((await listRows(routes, 'organized')).length, 1)
+
+  const out = await exportEntries(routes, { scope: 'all' })
+  assert.equal(out.entries.length, 1, '同正文去重')
+  assert.deepEqual(out.entries[0], { text: '同名正文', category: 'fact', locked: true, noInject: true }, '留下的应是带标记的那份')
+})
+
+test('同一正文在 raw 和 archive 重复时 scope=all+includeArchive 保留先出现的 raw 那份(不带标记)', async () => {
+  const { routes } = await boot()
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '待整理同名', category: 'fact' }, { text: '会被归档的同名', category: 'fact' }] },
+  })
+  // 归档一份正文相同的(用正式条目写进归档)
+  await call(routes, '/dsh-global-memory-api/import/apply', {
+    method: 'POST',
+    body: { entries: [{ text: '待整理同名', category: 'fact', locked: true }] },
+  })
+  const org = await listRows(routes, 'organized')
+  await call(routes, '/dsh-global-memory-api/archive', { method: 'POST', body: { id: org[0].id } })
+
+  const out = await exportEntries(routes, { scope: 'all', includeArchive: true })
+  const hits = out.entries.filter((e) => e.text === '待整理同名')
+  assert.equal(hits.length, 1, '只要一条')
+  // 顺序是 正式→待整理→归档;此时正式层已空,raw 先出现,归档(带锁定标记)在后被跳过
+  assert.deepEqual(hits[0], { text: '待整理同名', category: 'fact' }, '先出现的是 raw 那份')
+})
+
+test('自定义分类表下带标记条目往返:分类名原样保留,表外名归 current 兜底', async () => {
+  const { routes } = await boot({
+    settingsValue: { categories: [{ name: 'food', label: '吃的' }, { name: 'other', label: '其它' }] },
+  })
+  const applied = await applyEntries(routes, [
+    { text: '主人爱吃大白饭', category: 'food', locked: true },
+    { text: '表外分类的一条', category: 'work', locked: true, noInject: true },
+    { text: '普通流水', category: 'food' },
+  ])
+  assert.equal(applied.status, 200)
+  assert.equal(applied.body.restored, 2)
+  assert.equal(applied.body.pending, 1)
+
+  const organized = await listRows(routes, 'organized')
+  const org = new Map(organized.map((r) => [r.text, r]))
+  assert.equal(org.get('主人爱吃大白饭').category, 'food', '自定义分类原样保留')
+  assert.equal(org.get('主人爱吃大白饭').locked, true)
+  assert.equal(org.get('表外分类的一条').category, 'other', '不允许新分类时表外归兜底')
+  assert.equal(org.get('表外分类的一条').noInject, true)
+  const raw = await listRows(routes, 'raw')
+  assert.equal(raw[0].category, 'food', '流水的自定义分类也保留')
+
+  const { entries } = await exportEntries(routes, { scope: 'all' })
+  const byText = new Map(entries.map((e) => [e.text, e]))
+  assert.deepEqual(byText.get('主人爱吃大白饭'), { text: '主人爱吃大白饭', category: 'food', locked: true })
+  assert.deepEqual(byText.get('表外分类的一条'), { text: '表外分类的一条', category: 'other', locked: true, noInject: true })
+  assert.deepEqual(byText.get('普通流水'), { text: '普通流水', category: 'food' })
+})
+
+test('allowNewCategories 开着时,带标记条目导入保留表外合法分类,预览也认它', async () => {
+  const { routes } = await boot({
+    settingsValue: {
+      categories: [{ name: 'other', label: '其它' }],
+      allowNewCategories: true,
+    },
+  })
+  const preview = await previewText(
+    routes,
+    JSON.stringify({
+      entries: [
+        { text: '爱喝豆浆', category: 'drink', locked: true, noInject: true },
+        { text: '饮料记录', category: 'Drink' },
+      ],
+    }),
+  )
+  assert.equal(preview.ok, true)
+  const pv = Object.fromEntries(preview.entries.map((e) => [e.text, e]))
+  assert.equal(pv['爱喝豆浆'].category, 'drink', '开着开关时预览就保留表外合法分类')
+  assert.equal(pv['爱喝豆浆'].locked, true)
+  assert.equal(pv['饮料记录'].category, 'drink', '分类名会规整为小写')
+
+  const applied = await applyEntries(routes, preview.entries)
+  assert.equal(applied.body.restored, 1)
+  assert.equal(applied.body.pending, 1)
+  const organized = await listRows(routes, 'organized')
+  assert.equal(organized[0].category, 'drink')
+  assert.equal(organized[0].locked, true)
+  assert.equal(organized[0].noInject, true)
+  const raw = await listRows(routes, 'raw')
+  assert.equal(raw[0].category, 'drink')
+
+  const { entries } = await exportEntries(routes, { scope: 'all' })
+  assert.deepEqual(
+    entries.sort((a, b) => a.text.localeCompare(b.text)),
+    [
+      { text: '爱喝豆浆', category: 'drink', locked: true, noInject: true },
+      { text: '饮料记录', category: 'drink' },
+    ].sort((a, b) => a.text.localeCompare(b.text)),
+  )
 })

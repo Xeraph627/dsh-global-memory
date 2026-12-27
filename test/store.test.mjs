@@ -302,6 +302,44 @@ test('writeMany 默认进 raw,不会污染正式条目', async () => {
   assert.equal(store.listRaw().length, 1)
 })
 
+test('writeMany into organized 透传 locked / noInject,且只认严格的 true', async () => {
+  const { store } = makeStore()
+  const r = await store.writeMany([
+    { text: '带两个标记回正式区', category: 'user', locked: true, noInject: true },
+    { text: '只带锁定回正式区', category: 'rule', locked: true },
+    { text: '只带不注入回正式区', category: 'fact', noInject: true },
+    { text: '脏值不算标记', category: 'user', locked: 'true', noInject: 1 },
+  ], { into: 'organized', origin: 'import' })
+  assert.equal(r.ok, true)
+  assert.equal(r.written, 4)
+  const byText = new Map(store.listOrganized().map((e) => [e.text, e]))
+  assert.equal(byText.get('带两个标记回正式区').locked, true)
+  assert.equal(byText.get('带两个标记回正式区').noInject, true)
+  assert.equal(byText.get('带两个标记回正式区').origin, 'import')
+  assert.equal(byText.get('只带锁定回正式区').locked, true)
+  assert.equal(byText.get('只带锁定回正式区').noInject, undefined)
+  assert.equal(byText.get('只带不注入回正式区').noInject, true)
+  assert.equal(byText.get('只带不注入回正式区').locked, undefined)
+  assert.equal(byText.get('脏值不算标记').locked, undefined)
+  assert.equal(byText.get('脏值不算标记').noInject, undefined)
+})
+
+test('writeMany into raw 不留 locked / noInject', async () => {
+  const { store } = makeStore()
+  await store.writeMany([{ text: '流水一条', locked: true, noInject: true }], { into: 'raw' })
+  const row = store.listRaw()[0]
+  assert.equal(row.locked, undefined, 'raw 不认锁')
+  assert.equal(row.noInject, undefined, 'raw 永远不注入,标记不留')
+})
+
+test('write into raw 即使传了标记也不留(和 updateEntry 的语义一致)', async () => {
+  const { store } = makeStore()
+  await store.write({ text: 'raw 的流水', locked: true, noInject: true })
+  const row = store.listRaw()[0]
+  assert.equal(row.locked, undefined)
+  assert.equal(row.noInject, undefined)
+})
+
 test('stats 反映三张表', async () => {
   const { store } = makeStore()
   assert.deepEqual(store.stats(), {
