@@ -34,6 +34,7 @@ import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec
 import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
 import {
   ORGANIZE_INPUT_BUDGET,
+  ORGANIZE_INSTRUCTION_MAX,
   buildOrganizeInput,
   diffOrganize,
   organizeEntryKey,
@@ -952,6 +953,8 @@ export function apply(ctx, config) {
         batchRawScope: scope === null ? null : rawScopeMode,
         // 因为分类不在本批而原样留在待整理区的流水条数
         rawOutOfScope,
+        // 这次整理用户附带的补充要求(没有就是空串),草稿预览里回显用
+        instruction: typeof options.instruction === 'string' ? options.instruction.trim().slice(0, ORGANIZE_INSTRUCTION_MAX) : '',
         provider: route.provider,
         model: route.model,
         source: route.source,

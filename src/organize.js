@@ -23,6 +23,9 @@ export const ORGANIZE_MAX_ENTRIES = 200
 /** 送进模型的正文总预算(字符)。超了就按新旧截断,避免把上下文撑爆。 */
 export const ORGANIZE_INPUT_BUDGET = 12000
 
+/** 用户补充的整理要求最多多长(字符)。防止把一整篇需求塞进提示词。 */
+export const ORGANIZE_INSTRUCTION_MAX = 2000
+
 /**
  * 整理时给模型的系统提示。
  *
@@ -63,6 +66,7 @@ export function buildOrganizePrompt(categories) {
     '4. 绝对不许编造。原材料没说的信息一个字都不要加。不确定就写得保守。',
     '5. 每条独立成句、脱离上下文也能看懂,不要写"他""那个""上面说的"。',
     `6. 每条挂一个分类,只能从这些里选:${described}。不要自创分类名。`,
+    '7. 用户可能附带补充要求(如「精简记忆」「合并相关度高的条目」)。在不违反以上规则的前提下,优先按补充要求整理。',
     '',
     `输出格式:只输出 JSON 数组,不要解释、不要代码块围栏。形如:`,
     example,
@@ -148,7 +152,7 @@ function takeWithinBudget(entries, budget, showMeta, categories) {
  * @param {object} input
  * @param {Array<{text:string,category?:string,locked?:boolean}>} input.organized 现有正式条目
  * @param {Array<{text:string,category?:string}>} input.raw 待整理的流水条目
- * @param {string} [input.instruction] 用户补充要求
+ * @param {string} [input.instruction] 用户补充的整理要求(如「精简记忆」),附在提示词末尾,超长截断
  * @param {number} [input.budgetChars]
  * @param {Array<{ name: string, label: string }>} [input.categories] 当前分类表
  * @returns {{
@@ -186,7 +190,8 @@ export function buildOrganizeInput(input) {
   )
   if (existing.dropped > 0) parts.push(`(已有记忆过多,省略了 ${existing.dropped} 条最旧的)`)
   if (flow.dropped > 0) parts.push(`(流水过多,省略了 ${flow.dropped} 条最旧的)`)
-  const instruction = typeof input?.instruction === 'string' ? input.instruction.trim() : ''
+  const rawInstruction = typeof input?.instruction === 'string' ? input.instruction.trim() : ''
+  const instruction = rawInstruction.slice(0, ORGANIZE_INSTRUCTION_MAX)
   if (instruction !== '') parts.push(`【用户补充要求】\n${instruction}`)
   parts.push('现在输出整理后的完整 JSON 数组。')
 

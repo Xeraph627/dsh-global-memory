@@ -3272,3 +3272,164 @@ test('选项:完整提示词预设的兜底开关默认开,点击写配置', asy
   const after = find(tree, (n) => n.props && n.props['data-key'] === 'completePromptInject')[0]
   assert.equal(after.props['aria-checked'], 'false', '保存后回填成关闭')
 })
+
+// ---------- AI 整理:自定义整理要求 + 隐藏未改动(0.4.1) ----------
+
+test('AI 整理:整理要求输入框随草稿请求一起发给模型', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/organize/draft')) {
+        posts.push(JSON.parse(init.body))
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '合并后的一条', category: 'user' }],
+          meta: { diff: { added: 1, removed: 0, kept: 0, entries: [{ text: '合并后的一条', category: 'user', change: 'added' }] }, instruction: '精简记忆' },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 10))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const box = find(tree, (n) => n.type === 'textarea' && n.props.name === 'gm-org-instruction')[0]
+  assert.ok(box, '整理前要有「整理要求」输入框')
+  assert.ok(textOf(tree).includes('整理要求'), '要有标签')
+
+  // 没填时不带 instruction 字段
+  await buttonByText(tree, '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(posts.length, 1)
+  assert.equal('instruction' in posts[0], false, '空要求不该发给服务端')
+
+  // 回到 idle 再填要求生成一次
+  await buttonByText(React.render(section.Component({ close() {} })), '放弃草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  tree = React.render(section.Component({ close() {} }))
+  const box2 = find(tree, (n) => n.type === 'textarea' && n.props.name === 'gm-org-instruction')[0]
+  box2.props.onChange({ target: { value: '精简记忆，合并相关度高的条目' } })
+  await new Promise((r) => setTimeout(r, 10))
+
+  tree = React.render(section.Component({ close() {} }))
+  await buttonByText(tree, '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(posts.length, 2)
+  assert.equal(posts[1].instruction, '精简记忆，合并相关度高的条目', '填写的要求要随请求发出')
+
+  // 草稿里回显这次用的要求
+  tree = React.render(section.Component({ close() {} }))
+  assert.ok(textOf(tree).includes('本次整理要求'), '草稿里要回显这次用的要求')
+})
+
+test('AI 整理:草稿默认隐藏未改动条目,可切换显示', async () => {
+  const posts = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/apply')) {
+        posts.push(JSON.parse(init.body))
+        return jsonResponse(200, { ok: true, written: 3, generationId: 'gen-1' })
+      }
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [
+            { text: '不变的一条', category: 'user' },
+            { text: '改写后的一条', category: 'fact' },
+            { text: '新加的一条', category: 'fact' },
+          ],
+          meta: {
+            diff: {
+              added: 1, kept: 1, rewritten: 1, removed: 0, lockedKept: 0, byCategory: {},
+              entries: [
+                { text: '不变的一条', category: 'user', change: 'kept' },
+                { text: '改写后的一条', category: 'fact', change: 'rewritten', matchedText: '改写前的一条', score: 0.8 },
+                { text: '新加的一条', category: 'fact', change: 'added' },
+              ],
+              removedEntries: [],
+            },
+            restoredLocked: 0, droppedRaw: 0, includedRaw: 3,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+
+  let tree = React.render(section.Component({ close() {} }))
+  let values = find(tree, (n) => n.type === 'textarea').map((t) => t.props.value)
+  assert.ok(values.includes('改写后的一条'), '改写的那条要显示')
+  assert.ok(values.includes('新加的一条'), '新增的那条要显示')
+  assert.ok(!values.includes('不变的一条'), '未改动的条目默认隐藏')
+  let text = textOf(tree)
+  assert.ok(text.includes('已隐藏 1 条未改动'), '要告诉用户隐藏了几条')
+  const toggle = find(tree, (n) => n.type === 'button' && n.props['data-toggle-unchanged'] !== undefined)[0]
+  assert.ok(toggle, '要有显示/隐藏未改动的切换按钮')
+  assert.ok(textOf(toggle).includes('显示未改动（1）'), '按钮上带条数')
+
+  // 点一下切换成显示
+  await toggle.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  tree = React.render(section.Component({ close() {} }))
+  values = find(tree, (n) => n.type === 'textarea').map((t) => t.props.value)
+  assert.ok(values.includes('不变的一条'), '切换后未改动的要显示出来')
+  const toggle2 = find(tree, (n) => n.type === 'button' && n.props['data-toggle-unchanged'] !== undefined)[0]
+  assert.ok(textOf(toggle2).includes('隐藏未改动（1）'), '按钮变成隐藏')
+
+  // 保存时仍然提交全部条目(包括被隐藏的),不能悄悄丢掉
+  await buttonByText(tree, '确认并保存').props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(posts.length, 1)
+  assert.equal(posts[0].entries.length, 3, '隐藏只是显示层的事,保存要提交全部 3 条')
+  assert.ok(posts[0].entries.some((e) => e.text === '不变的一条'), '被隐藏的未改动条目也要提交')
+  assert.ok(!textOf(React.render(section.Component({ close() {} }))).includes('生成整理草稿'), '保存后进入 done 状态')
+})
+
+test('AI 整理:全部未改动时隐藏后给一句话,不是空白', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return settingsReadResponse()
+      if (url.includes('/organize/draft')) {
+        return jsonResponse(200, {
+          ok: true,
+          draft: [{ text: '不变的一条', category: 'user' }],
+          meta: {
+            diff: { added: 0, kept: 1, rewritten: 0, removed: 0, lockedKept: 0, byCategory: {}, entries: [{ text: '不变的一条', category: 'user', change: 'kept' }], removedEntries: [] },
+            restoredLocked: 0, droppedRaw: 0, includedRaw: 1,
+          },
+        })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 20))
+
+  await buttonByText(React.render(section.Component({ close() {} })), '生成整理草稿').props.onClick()
+  await new Promise((r) => setTimeout(r, 20))
+  const tree = React.render(section.Component({ close() {} }))
+  const values = find(tree, (n) => n.type === 'textarea').map((t) => t.props.value)
+  assert.ok(!values.includes('不变的一条'), '未改动的隐藏')
+  const text = textOf(tree)
+  assert.ok(text.includes('没有改动任何条目'), '要说明这次没改动,而不是让人以为草稿空了')
+  assert.ok(text.includes('显示未改动（1）'), '还能切回显示')
+})

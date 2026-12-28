@@ -2158,3 +2158,59 @@ test('allowNewCategories 开着时,带标记条目导入保留表外合法分类
     ].sort((a, b) => a.text.localeCompare(b.text)),
   )
 })
+
+// ---------- AI 整理:用户补充要求(0.4.1) ----------
+
+test('/organize/draft 把用户补充要求带给模型,并在 meta 里回显', async () => {
+  const draftJson = '[{"category":"user","text":"主人喜欢大白饭"}]'
+  const { routes, tools, llmCalls } = await boot({
+    llm: fakeModel(draftJson),
+    selection: { provider: 'p', model: 'm' },
+  })
+  await seedRaw(tools, ['主人说他爱吃大白饭'])
+
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', {
+    method: 'POST',
+    body: { instruction: '  精简记忆，合并相关度高的条目  ' },
+  })
+  assert.equal(out.status, 200)
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+
+  const sent = llmCalls[0].messages[0].content[0].text
+  assert.match(sent, /【用户补充要求】\n精简记忆，合并相关度高的条目/, '要求要进模型输入')
+  assert.ok(llmCalls[0].system.includes('补充要求'), '系统提示也要告诉模型有补充要求这回事')
+  assert.equal(payload.meta.instruction, '精简记忆，合并相关度高的条目', 'meta 要回显这次用的要求(trim 过)')
+})
+
+test('/organize/draft 不传要求时照旧,meta.instruction 是空串', async () => {
+  const { routes, tools, llmCalls } = await boot({
+    llm: fakeModel('[{"category":"user","text":"主人喜欢大白饭"}]'),
+    selection: { provider: 'p', model: 'm' },
+  })
+  await seedRaw(tools, ['主人说他爱吃大白饭'])
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', { method: 'POST', body: {} })
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+  assert.ok(!llmCalls[0].messages[0].content[0].text.includes('【用户补充要求】'), '没要求就不该多这一段')
+  assert.equal(payload.meta.instruction, '')
+})
+
+test('/organize/draft 的补充要求超长会截断,不会无限撑大提示词', async () => {
+  const { routes, tools, llmCalls } = await boot({
+    llm: fakeModel('[{"category":"user","text":"主人喜欢大白饭"}]'),
+    selection: { provider: 'p', model: 'm' },
+  })
+  await seedRaw(tools, ['主人说他爱吃大白饭'])
+  const out = await call(routes, '/dsh-global-memory-api/organize/draft', {
+    method: 'POST',
+    body: { instruction: '精'.repeat(5000) },
+  })
+  const payload = JSON.parse(out.text)
+  assert.equal(payload.ok, true)
+  const sent = llmCalls[0].messages[0].content[0].text
+  const m = /【用户补充要求】\n(精+)/.exec(sent)
+  assert.ok(m, '要有补充要求段')
+  assert.equal(m[1].length, 2000, '截到 2000 字')
+  assert.equal(payload.meta.instruction.length, 2000, '回显的也是截断后的')
+})

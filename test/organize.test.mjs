@@ -12,6 +12,7 @@ import {
   reapplyUnseen,
   sortByCategory,
   ORGANIZE_MAX_ENTRIES,
+  ORGANIZE_INSTRUCTION_MAX,
 } from '../src/organize.js'
 
 test('extractJsonArray 剥掉代码围栏和前言', () => {
@@ -409,4 +410,41 @@ test('sortByCategory 保留 noInject,排序不该改变语义', () => {
   assert.deepEqual(sorted.map((e) => e.text), ['甲', '乙'])
   assert.equal(sorted[1].noInject, true)
   assert.equal(sorted[0].noInject, undefined)
+})
+
+// ---------- 用户补充的整理要求(0.4.1) ----------
+
+test('buildOrganizeInput 把用户补充要求附在提示词末尾', () => {
+  const r = buildOrganizeInput({
+    organized: [{ text: '用户喜欢大白饭', category: 'user' }],
+    raw: [{ text: '用户说最近想少吃点', category: 'user' }],
+    instruction: '  精简记忆,合并相关度高的条目  ',
+  })
+  assert.match(r.text, /【用户补充要求】\n精简记忆,合并相关度高的条目/)
+  assert.ok(r.text.endsWith('现在输出整理后的完整 JSON 数组。'), '补充要求要在最后那条指令之前')
+  assert.ok(r.text.indexOf('【用户补充要求】') > r.text.indexOf('【流水】'), '补充要求要放在材料后面')
+})
+
+test('buildOrganizeInput 没给要求时不多出【用户补充要求】段', () => {
+  const r = buildOrganizeInput({ organized: [{ text: 'A' }], raw: [{ text: 'B' }] })
+  assert.ok(!r.text.includes('【用户补充要求】'))
+  const blank = buildOrganizeInput({ organized: [{ text: 'A' }], raw: [{ text: 'B' }], instruction: '   \n  ' })
+  assert.ok(!blank.text.includes('【用户补充要求】'), '纯空白不算要求')
+})
+
+test('buildOrganizeInput 补充要求超长会截断', () => {
+  const r = buildOrganizeInput({
+    organized: [{ text: 'A' }],
+    raw: [{ text: 'B' }],
+    instruction: '要'.repeat(ORGANIZE_INSTRUCTION_MAX + 500),
+  })
+  const m = /【用户补充要求】\n([^\n]*)/.exec(r.text)
+  assert.ok(m, '要有补充要求段')
+  assert.equal(m[1].length, ORGANIZE_INSTRUCTION_MAX, '截到上限')
+})
+
+test('系统提示里告诉模型要优先遵守用户的补充要求', () => {
+  const prompt = buildOrganizePrompt()
+  assert.ok(prompt.includes('补充要求'), '系统提示要提到补充要求')
+  assert.ok(prompt.includes('精简记忆'), '要举用户会写的例子')
 })

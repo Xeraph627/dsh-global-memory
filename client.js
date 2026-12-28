@@ -269,6 +269,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-optgrouptitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-optgroupbody{display:flex;flex-direction:column;gap:10px}',
       '.gm-orgblock{display:flex;flex-direction:column;gap:8px}',
+      '.gm-orginstruction{width:100%;box-sizing:border-box;min-height:54px;resize:vertical;font:inherit;font-size:12px;line-height:1.6;padding:8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-optitle{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-optrow{display:flex;gap:8px;align-items:flex-start;font-size:12px;line-height:1.6}',
       '.gm-optrow input[type=checkbox]{margin-top:3px;flex:none}',
@@ -434,6 +435,14 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.locked': '另有 {n} 条锁定条目已自动保留',
         'org.unseen': '另有 {n} 条没送进模型的条目已自动原样保留',
         'org.truncated': '本次超出输入预算（{budget} 字）：有 {organized} 条正式条目、{raw} 条流水没送进模型。没送进的正式条目已原样保留、不会被删，没送进的流水会留在待整理区；想一次整理更多，可在「选项」里调大整理输入预算。',
+        'org.instructionLabel': '整理要求（可选）',
+        'org.instructionPlaceholder': '例如：精简记忆；合并相关度高的条目',
+        'org.instructionHint': '随这次整理一起发给模型，只影响这一次生成，不会保存。',
+        'org.instructionEcho': '本次整理要求：{text}',
+        'org.showUnchanged': '显示未改动（{n}）',
+        'org.hideUnchanged': '隐藏未改动（{n}）',
+        'org.hiddenNote': '已隐藏 {n} 条未改动条目，只显示有变化的。',
+        'org.noChangeHidden': '这次整理没有改动任何条目，草稿与现状一致。',
         'org.batchLabel': '分批整理',
         'org.batchAll': '不勾 = 整库一起整理',
         'org.batchPicked': '已选 {n} 类，只整理这些',
@@ -674,6 +683,14 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'org.locked': '{n} locked entries kept automatically',
         'org.unseen': '{n} entries not sent to the model were kept as-is',
         'org.truncated': 'Over the input budget ({budget} chars): {organized} organized entries and {raw} pending entries were not sent to the model. Those entries were kept untouched — none were deleted; skipped pending entries stay in the pending tab. Raise the organize input budget in Options to fit more in one run.',
+        'org.instructionLabel': 'Instructions (optional)',
+        'org.instructionPlaceholder': 'e.g. condense memories; merge closely related entries',
+        'org.instructionHint': 'Sent to the model with this organize run only; not saved.',
+        'org.instructionEcho': 'Instructions used: {text}',
+        'org.showUnchanged': 'Show unchanged ({n})',
+        'org.hideUnchanged': 'Hide unchanged ({n})',
+        'org.hiddenNote': '{n} unchanged entries are hidden; only changed ones are shown.',
+        'org.noChangeHidden': 'This organize run changed nothing — the draft matches what you have.',
         'org.batchLabel': 'Organize in batches',
         'org.batchAll': 'Nothing selected = whole library',
         'org.batchPicked': '{n} categories selected — only these are organized',
@@ -1197,6 +1214,10 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       // 记忆库大到一次装不进预算时,这是唯一能真整理完的办法 ——
       // 一次只碰一类,其余原样留在库里。
       const [batchCategories, setBatchCategories] = React.useState([])
+      // 可选的整理要求(如「精简记忆」「合并相关度高的条目」),随这次生成发给模型。
+      const [instruction, setInstruction] = React.useState('')
+      // 草稿预览里是否显示未改动的条目。默认隐藏,只聚焦「改了哪些」。
+      const [showUnchanged, setShowUnchanged] = React.useState(false)
 
       const toggleBatch = (name) => {
         setBatchCategories((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : [...prev, name]))
@@ -1215,6 +1236,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             payload.scopeCategories = batchCategories
             payload.includeRaw = true
           }
+          if (instruction.trim() !== '') payload.instruction = instruction
           const out = await api('/organize/draft', payload)
           if (out && out.ok) {
             const draft = Array.isArray(out.draft) ? out.draft : []
@@ -1227,6 +1249,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               draft.map((e, i) => (marks[i] ? { ...e, change: marks[i].change, matchedText: marks[i].matchedText, categoryChanged: marks[i].categoryChanged } : e)),
             )
             setMeta(out.meta || null)
+            setShowUnchanged(false)
             setPhase('review')
           } else {
             setErr(t('org.errDraft', { msg: (out && out.message) || '' }))
@@ -1257,7 +1280,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
        * 点了之后还看到它挂在下面。
        */
       const keepRemoved = (row) => {
-        setEntries((prev) => [...prev, { text: row.text, category: row.category, change: 'kept' }])
+        // revealed:用户刚亲手加回来的条目,即使算「未改动」也要看得见。
+        setEntries((prev) => [...prev, { text: row.text, category: row.category, change: 'kept', revealed: true }])
         setMeta((prev) => {
           if (!prev || !prev.diff || !Array.isArray(prev.diff.removedEntries)) return prev
           return {
@@ -1310,6 +1334,7 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         setPhase('idle')
         setEntries([])
         setMeta(null)
+        setShowUnchanged(false)
         setErr('')
       }
 
@@ -1377,6 +1402,31 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               : null,
           ),
         )
+
+        // 整理要求:可选,随这次生成发给模型,不影响配置也不落盘。
+        children.push(
+          React.createElement(
+            'div',
+            { className: 'gm-optblock', key: 'instruction' },
+            React.createElement(
+              'label',
+              { className: 'gm-optlabel', htmlFor: 'gm-org-instruction' },
+              t('org.instructionLabel'),
+            ),
+            React.createElement('textarea', {
+              id: 'gm-org-instruction',
+              name: 'gm-org-instruction',
+              className: 'gm-orginstruction',
+              value: instruction,
+              rows: 2,
+              maxLength: 2000,
+              placeholder: t('org.instructionPlaceholder'),
+              disabled: busy,
+              onChange: (e) => setInstruction(e.target.value),
+            }),
+            React.createElement('div', { className: 'gm-hint' }, t('org.instructionHint')),
+          ),
+        )
       }
 
       if (phase === 'review') {
@@ -1442,6 +1492,48 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               ),
             )
           }
+          // 回显这次带给模型的整理要求,让人知道草稿是按什么口径产出的。
+          if (typeof meta.instruction === 'string' && meta.instruction.trim() !== '') {
+            children.push(
+              React.createElement('div', { className: 'gm-hint', key: 'instructionEcho' }, t('org.instructionEcho', { text: meta.instruction.trim() })),
+            )
+          }
+        }
+
+        // 默认隐藏「未改动」的条目:整理结果常常只动了少数几条,平铺出来
+        // 看不出重点。只算真正一字不差且分类没变的;新增、改写、换分类都留着。
+        const isUnchanged = (entry) => (entry.change || 'added') === 'kept' && entry.categoryChanged !== true && entry.revealed !== true
+        const unchangedCount = entries.filter(isUnchanged).length
+        const visibleIndexes = []
+        entries.forEach((entry, index) => {
+          if (showUnchanged || !isUnchanged(entry)) visibleIndexes.push(index)
+        })
+        if (unchangedCount > 0) {
+          children.push(
+            React.createElement(
+              'div',
+              { className: 'gm-row', key: 'unchangedToggle' },
+              React.createElement(
+                'button',
+                {
+                  className: 'gm-btn',
+                  'data-toggle-unchanged': '',
+                  onClick: () => setShowUnchanged((prev) => !prev),
+                },
+                showUnchanged
+                  ? t('org.hideUnchanged', { n: unchangedCount })
+                  : t('org.showUnchanged', { n: unchangedCount }),
+              ),
+              !showUnchanged
+                ? React.createElement('span', { className: 'gm-hint' }, t('org.hiddenNote', { n: unchangedCount }))
+                : null,
+            ),
+          )
+        }
+        if (!showUnchanged && visibleIndexes.length === 0 && entries.length > 0) {
+          children.push(
+            React.createElement('div', { className: 'gm-hint', key: 'noChange' }, t('org.noChangeHidden')),
+          )
         }
 
         // 图例:让人知道这几种底色/标签是什么意思
@@ -1456,7 +1548,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           ),
         )
 
-        entries.forEach((entry, index) => {
+        visibleIndexes.forEach((index) => {
+          const entry = entries[index]
           const change = entry.change || 'added'
           const tagText =
             change === 'kept'
