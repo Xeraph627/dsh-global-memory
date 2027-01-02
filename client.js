@@ -278,6 +278,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       '.gm-optlabel{display:flex;gap:6px;align-items:center;font-weight:600;color:var(--dsw-alias-label-primary)}',
       '.gm-num{width:110px;font:inherit;font-size:12px;padding:3px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
       '.gm-optinput{max-width:320px}',
+      '.gm-keyrow{display:flex;gap:6px;align-items:center;flex-wrap:wrap;max-width:100%}',
+      '.gm-keyrow .gm-optinput{flex:0 1 320px;min-width:160px}',
       '.gm-choices{display:flex;flex-direction:column;gap:4px}',
       '.gm-choice{display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer;padding:2px 0}',
       '.gm-choice.on{color:var(--dsw-alias-brand-primary);font-weight:600}',
@@ -556,6 +558,43 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.recallIgnoredEntries': '标了「不注入」的条目也允许召回',
         'opt.recallIgnoredEntriesHint':
           '开着时,那些不首轮注入的条目在话题命中时仍会被补进上下文。关掉则它们只能靠 memory_search 主动查。',
+        'opt.group.embedding': '语义检索（Embedding）',
+        'opt.group.embeddingDesc': '接入第三方 Embedding 服务,用向量判断记忆是否相关。关着时沿用原来的词法检索。',
+        'opt.embeddingEnabled': '启用 Embedding 语义检索',
+        'opt.embeddingEnabledHint':
+          '开启后,自动召回、memory_search 兜底层和写入/晋升去重改用向量相似度;请求出错或超时会自动退回词法检索。注意:开启后记忆库正文(补算向量时可能是整库条目)与本轮提问都会发往下面配置的服务,属于隐私外发。',
+        'opt.embeddingNotReady': '已开启但还没配好（缺少服务地址或模型）,当前仍按词法检索。',
+        'opt.embeddingBaseUrl': '服务地址（OpenAI 兼容）',
+        'opt.embeddingBaseUrlHint': '例如 https://api.openai.com/v1 、https://api.siliconflow.cn/v1 或本地 http://127.0.0.1:11434/v1;会自动拼接 /embeddings。',
+        'opt.embeddingModel': 'Embedding 模型',
+        'opt.embeddingModelHint': '例如 text-embedding-3-small、BAAI/bge-m3。',
+        'opt.embeddingApiKey': 'API Key',
+        'opt.embeddingApiKeyHint': '界面不回显。保存后存进 DSH 凭据库,不会写进 cordis.patch.yml;没有保存时读取同名环境变量 {env};本地服务无需鉴权时可以都留空。',
+        'opt.embeddingKeyStored': '当前状态:已配置（保存在 DSH 凭据库）',
+        'opt.embeddingKeyEnv': '当前状态:已配置（来自环境变量 {env}）',
+        'opt.embeddingKeyDotenv': '当前状态:已配置（来自 .env）',
+        'opt.embeddingKeyNone': '当前状态:未配置',
+        'opt.embeddingKeyPlaceholder': '输入新的 API Key',
+        'opt.embeddingKeySave': '保存 Key',
+        'opt.embeddingKeyClear': '清除 Key',
+        'opt.embeddingKeyFailed': '保存 Key 失败:{msg}',
+        'opt.embeddingKeyCleared': '已从凭据库清除 Key',
+        'opt.embeddingMinScore': '语义召回的相似度阈值',
+        'opt.embeddingMinScoreHint': '0 到 1（余弦相似度）。不同模型的分数分布不同,建议先测试连接再按实际效果微调;默认 0.45。',
+        'opt.embeddingDedupeMinScore': '语义去重阈值',
+        'opt.embeddingDedupeMinScoreHint': '0 到 1。写入/晋升时与已有条目的余弦相似度达到它才判为重复;太高抓不住改写,太低会误拦,默认 0.92。',
+        'opt.embeddingTimeoutMs': '单次请求超时（毫秒）',
+        'opt.embeddingTimeoutMsHint':
+          '1000 到 60000,默认 10000;自动召回取查询向量时最多等 4 秒。请求失败后冷却 60 秒,期间直接用词法检索。',
+        'opt.embeddingBatchSize': '每批条数',
+        'opt.embeddingBatchSizeHint':
+          '1 到 64,默认 16。整批被服务端拒绝（400/413/422）时会自动对半拆开重试;仍失败或超时就退回词法检索。',
+        'opt.embeddingTest': '测试连接',
+        'opt.embeddingTesting': '测试中…',
+        'opt.embeddingTestOk': '连接成功:{model} · {dim} 维 · {ms}ms',
+        'opt.embeddingTestFail': '连接失败:{msg}',
+        'opt.embeddingLastError': '最近一次请求出错（{time}）:{msg};期间自动退回词法检索。',
+        'opt.embeddingCooling': '当前处于失败冷却期:暂时直接用词法检索,稍后会自动重试。',
         'opt.noInjectCategories': '整类不首轮注入',
         'opt.noInjectCategoriesHint':
           '勾上的分类不会在会话开头进系统提示,省上下文。只影响自动注入,这些条目照样能被检索到。',
@@ -805,6 +844,43 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         'opt.recallIgnoredEntries': 'Let "not injected" entries be recalled',
         'opt.recallIgnoredEntriesHint':
           'When on, entries marked to skip first-turn injection can still be pulled in when the topic matches. When off, only memory_search can reach them.',
+        'opt.group.embedding': 'Semantic retrieval (embedding)',
+        'opt.group.embeddingDesc': 'Connect a third-party embedding service to judge relevance by vector similarity. When off, the existing lexical retrieval stays in use.',
+        'opt.embeddingEnabled': 'Enable embedding-based retrieval',
+        'opt.embeddingEnabledHint':
+          'When on, auto recall, the memory_search fallback layer, and write/promote dedupe use vector similarity; failures or timeouts fall back to lexical retrieval automatically. Note: with this on, memory text (possibly the whole library when computing vectors) and this turn\'s prompt are sent to the service configured below — that is an outbound privacy cost.',
+        'opt.embeddingNotReady': 'Enabled but incomplete (missing endpoint or model); lexical retrieval is still in use.',
+        'opt.embeddingBaseUrl': 'Service endpoint (OpenAI-compatible)',
+        'opt.embeddingBaseUrlHint': 'e.g. https://api.openai.com/v1, https://api.siliconflow.cn/v1, or local http://127.0.0.1:11434/v1. /embeddings is appended automatically.',
+        'opt.embeddingModel': 'Embedding model',
+        'opt.embeddingModelHint': 'e.g. text-embedding-3-small or BAAI/bge-m3.',
+        'opt.embeddingApiKey': 'API key',
+        'opt.embeddingApiKeyHint': 'Never shown back in the UI. Saved keys go into the DSH credential store, never into cordis.patch.yml; when none is saved the environment variable {env} is used. Local services without auth can leave it empty.',
+        'opt.embeddingKeyStored': 'Status: configured (stored in the DSH credential store)',
+        'opt.embeddingKeyEnv': 'Status: configured (from env {env})',
+        'opt.embeddingKeyDotenv': 'Status: configured (from .env)',
+        'opt.embeddingKeyNone': 'Status: not configured',
+        'opt.embeddingKeyPlaceholder': 'Enter a new API key',
+        'opt.embeddingKeySave': 'Save key',
+        'opt.embeddingKeyClear': 'Clear key',
+        'opt.embeddingKeyFailed': 'Could not save key: {msg}',
+        'opt.embeddingKeyCleared': 'Key removed from the credential store',
+        'opt.embeddingMinScore': 'Semantic recall threshold',
+        'opt.embeddingMinScoreHint': '0 to 1 (cosine similarity). Distributions differ by model; test the connection first, then tune against real hits. Default 0.45.',
+        'opt.embeddingDedupeMinScore': 'Semantic dedupe threshold',
+        'opt.embeddingDedupeMinScoreHint': '0 to 1. A write/promote counts as duplicate once cosine similarity reaches it; too high misses paraphrases, too low blocks new memories. Default 0.92.',
+        'opt.embeddingTimeoutMs': 'Request timeout (ms)',
+        'opt.embeddingTimeoutMsHint':
+          '1000 to 60000, default 10000. Auto recall caps the query embedding at 4s. After a failure the service cools down for 60s and lexical retrieval is used.',
+        'opt.embeddingBatchSize': 'Entries per batch',
+        'opt.embeddingBatchSizeHint':
+          '1 to 64, default 16. Batches rejected by the server (400/413/422) are split in half automatically; persistent failures or timeouts fall back to lexical retrieval.',
+        'opt.embeddingTest': 'Test connection',
+        'opt.embeddingTesting': 'Testing…',
+        'opt.embeddingTestOk': 'Connected: {model} · {dim} dims · {ms}ms',
+        'opt.embeddingTestFail': 'Connection failed: {msg}',
+        'opt.embeddingLastError': 'Last request failed ({time}): {msg}; lexical retrieval is used in the meantime.',
+        'opt.embeddingCooling': 'Cooling down after a failure: lexical retrieval is used for now and retried automatically.',
         'opt.noInjectCategories': 'Categories skipped on first turn',
         'opt.noInjectCategoriesHint':
           'Checked categories stay out of the system prompt on new sessions, saving context. Only affects automatic injection; they remain searchable.',
@@ -2183,12 +2259,27 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
       const [note, setNote] = React.useState('')
       /** 宿主可用的 provider / 模型目录,给「整理用哪个模型」做下拉 */
       const [catalog, setCatalog] = React.useState(null)
+      /** Embedding API Key 是只写字段:输入框只放本地草稿,不保存也从不由服务端回传 */
+      const [keyDraft, setKeyDraft] = React.useState('')
+      const [testing, setTesting] = React.useState(false)
+      const [testResult, setTestResult] = React.useState(null)
+      /**
+       * 写入按队列串行执行:相邻输入框很快 Tab 过去时,两次失焦保存都会排队
+       * 依次发出,不会因为「上一次还在飞」被静默丢掉。
+       */
+      const queueRef = React.useRef(Promise.resolve())
+      const pendingRef = React.useRef(0)
+      /** 最新 revision 同步放在 ref 里:排队的下一次写入要用上一个响应的新 revision */
+      const revisionRef = React.useRef(undefined)
+      /** 同步标记测试进行中,连点不会起多个请求 */
+      const testingRef = React.useRef(false)
 
       const load = React.useCallback(async () => {
         setErr('')
         try {
           const out = await api('/settings/read')
           if (out && out.ok) {
+            if (typeof out.revision === 'number') revisionRef.current = out.revision
             setState(out)
             if (typeof onEditable === 'function') onEditable(out.editable || {})
             // 顺手把分类表同步过来 —— 这是客户端唯一拿得到分类表的入口,
@@ -2232,49 +2323,82 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
        * 提交改动。可以一次改多个字段 —— 多个字段必须合成一次 mutate,
        * 否则每次写入都会 bump revision,第二次就撞乐观锁了。
        *
+       * 写入不丢弃、按调用顺序排队:每个任务用最新的 revision,响应里只
+       * 回填本次 patch 涉及到的字段,不会把用户在另一个输入框里还没保存
+       * 的草稿冲掉。
+       *
        * @param {object} patch 要改的字段
+       * @returns {Promise<boolean>} 这次写入是否成功
        */
-      const writePatch = async (patch) => {
-        if (busy) return
+      const writePatch = (patch) => {
+        pendingRef.current += 1
         setBusy(true)
-        setErr('')
-        setNote('')
-        try {
-          const out = await api('/settings/write', { patch, revision: state && state.revision })
-          if (out && out.ok) {
-            setState((prev) =>
-              prev === null
-                ? prev
-                : {
-                    ...prev,
-                    editable: out.editable || prev.editable,
-                    // 换上新 revision,下次保存才不会撞乐观锁
-                    revision: typeof out.revision === 'number' ? out.revision : prev.revision,
-                    // 分类表可能刚被改过,跟着回填
-                    categories: Array.isArray(out.categories) ? out.categories : prev.categories,
-                  },
-            )
-            // 分类表变了要让主面板跟着换分组
-            if (Array.isArray(out.categories)) setActiveCategories(out.categories)
-            if (typeof onEditable === 'function') onEditable(out.editable || {})
-            setNote(t('opt.saved'))
-          } else {
+        const run = async () => {
+          setErr('')
+          setNote('')
+          try {
+            const out = await api('/settings/write', { patch, revision: revisionRef.current })
+            if (out && out.ok) {
+              if (typeof out.revision === 'number') revisionRef.current = out.revision
+              setState((prev) => {
+                if (prev === null) return prev
+                const nextEditable = { ...(prev.editable || {}) }
+                if (out.editable && typeof out.editable === 'object') {
+                  for (const k of Object.keys(patch)) {
+                    if (Object.prototype.hasOwnProperty.call(out.editable, k)) nextEditable[k] = out.editable[k]
+                  }
+                }
+                return {
+                  ...prev,
+                  editable: nextEditable,
+                  // 换上新 revision,下次保存才不会撞乐观锁
+                  revision: typeof out.revision === 'number' ? out.revision : prev.revision,
+                  // 分类表可能刚被改过,跟着回填
+                  categories: Array.isArray(out.categories) ? out.categories : prev.categories,
+                  // Embedding 状态(Key 是否存在、是否已就绪、最近错误、是否冷却)每次写完由服务端重算
+                  ...(out.embeddingKey ? { embeddingKey: out.embeddingKey } : {}),
+                  ...(typeof out.embeddingReady === 'boolean' ? { embeddingReady: out.embeddingReady } : {}),
+                  ...(typeof out.embeddingReason === 'string' ? { embeddingReason: out.embeddingReason } : {}),
+                  ...(out.embeddingLastError !== undefined ? { embeddingLastError: out.embeddingLastError } : {}),
+                  ...(typeof out.embeddingCoolingDown === 'boolean'
+                    ? { embeddingCoolingDown: out.embeddingCoolingDown }
+                    : {}),
+                }
+              })
+              // 分类表变了要让主面板跟着换分组
+              if (Array.isArray(out.categories)) setActiveCategories(out.categories)
+              if (typeof onEditable === 'function') onEditable(out.editable || {})
+              setNote(t('opt.saved'))
+              setTestResult(null)
+              return true
+            }
             // 冲突时后端会带回最新 revision:先接住它,再提示用户重试
             if (out && typeof out.revision === 'number') {
+              revisionRef.current = out.revision
               setState((prev) => (prev === null ? prev : { ...prev, revision: out.revision }))
             }
             setErr(t('opt.errSave', { msg: (out && (out.message || out.error)) || '' }))
+            return false
+          } catch (error) {
+            // api() 把 payload 挂在 err.payload 上,冲突时也能拿到新 revision
+            const payload = error && error.payload
+            if (payload && typeof payload.revision === 'number') {
+              revisionRef.current = payload.revision
+              setState((prev) => (prev === null ? prev : { ...prev, revision: payload.revision }))
+            }
+            setErr(t('opt.errSave', { msg: (error && error.message) || '' }))
+            return false
           }
-        } catch (error) {
-          // api() 把 payload 挂在 err.payload 上,冲突时也能拿到新 revision
-          const payload = error && error.payload
-          if (payload && typeof payload.revision === 'number') {
-            setState((prev) => (prev === null ? prev : { ...prev, revision: payload.revision }))
-          }
-          setErr(t('opt.errSave', { msg: (error && error.message) || '' }))
-        } finally {
-          setBusy(false)
         }
+        const task = queueRef.current.then(run, run).finally(() => {
+          pendingRef.current -= 1
+          if (pendingRef.current === 0) setBusy(false)
+        })
+        queueRef.current = task.then(
+          () => undefined,
+          () => undefined,
+        )
+        return task
       }
 
       /**
@@ -2283,6 +2407,24 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
        * @param {unknown} value 新值
        */
       const write = (key, value) => writePatch({ [key]: value })
+
+      /** 把服务端返回的 embedding 状态合并进本地 state(不含 key 值) */
+      const applyEmbeddingStatus = (out) => {
+        if (!out) return
+        setState((prev) => {
+          if (prev === null) return prev
+          return {
+            ...prev,
+            ...(out.embeddingKey ? { embeddingKey: out.embeddingKey } : {}),
+            ...(typeof out.embeddingReady === 'boolean' ? { embeddingReady: out.embeddingReady } : {}),
+            ...(typeof out.embeddingReason === 'string' ? { embeddingReason: out.embeddingReason } : {}),
+            ...(out.embeddingLastError !== undefined ? { embeddingLastError: out.embeddingLastError } : {}),
+            ...(typeof out.embeddingCoolingDown === 'boolean'
+              ? { embeddingCoolingDown: out.embeddingCoolingDown }
+              : {}),
+          }
+        })
+      }
 
       if (state === null) {
         return React.createElement(
@@ -2357,12 +2499,14 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           React.createElement('input', {
             className: 'gm-num',
             type: 'number',
+            'data-key': key,
             min,
             max,
             // 阈值这类字段要小数:默认 step=1 时浏览器会把 0.25 判为非法。
             step: step === undefined ? undefined : step,
             value: String(ed[key] === undefined ? '' : ed[key]),
-            disabled: busy,
+            // 不因为别的字段正在保存就禁用它:失焦提交是异步的,禁用会打断
+            // 用户继续在相邻输入框里输入;写入本身由队列串行处理。
             onChange: (e) => {
               const raw = e.target.value
               setState((prev) =>
@@ -2370,7 +2514,13 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
               )
             },
             onBlur: (e) => {
-              const n = Number(e.target.value)
+              const raw = String(e.target.value).trim()
+              // 清空不是 0:空值直接回读,别让 Number('') === 0 把阈值存成「全部召回」
+              if (raw === '') {
+                load()
+                return
+              }
+              const n = Number(raw)
               if (!Number.isFinite(n) || n < min || n > max) {
                 // 越界就回读一次,别把脏值留在界面上
                 load()
@@ -2396,8 +2546,8 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
           React.createElement('input', {
             className: 'gm-input gm-optinput',
             type: 'text',
+            'data-key': key,
             value: String(ed[key] === undefined ? '' : ed[key]),
-            disabled: busy,
             placeholder: '—',
             onChange: (e) => {
               const raw = e.target.value
@@ -2586,6 +2736,218 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
         ),
       )
 
+      /**
+       * 保存 Embedding API Key。Key 不进配置文件:走 /embedding/key 写进
+       * DSH 凭据库(host 侧调 credentials 服务),响应只回状态不回传 key。
+       */
+      const saveKey = async () => {
+        const value = keyDraft.trim()
+        if (value === '') return
+        setKeyDraft('')
+        setErr('')
+        setNote('')
+        try {
+          const out = await api('/embedding/key', { action: 'set', value })
+          applyEmbeddingStatus(out)
+          setNote(t('opt.saved'))
+          setTestResult(null)
+        } catch (error) {
+          setKeyDraft((prev) => prev || value)
+          const payload = error && error.payload
+          const msg = (payload && (payload.message || payload.error)) || (error && error.message) || ''
+          setErr(t('opt.embeddingKeyFailed', { msg }))
+        }
+      }
+
+      /** 从凭据库清除 Key(环境变量兜底仍然生效) */
+      const clearKey = async () => {
+        setErr('')
+        setNote('')
+        try {
+          const out = await api('/embedding/key', { action: 'clear' })
+          applyEmbeddingStatus(out)
+          setNote(t('opt.embeddingKeyCleared'))
+          setTestResult(null)
+        } catch (error) {
+          const payload = error && error.payload
+          const msg = (payload && (payload.message || payload.error)) || (error && error.message) || ''
+          setErr(t('opt.embeddingKeyFailed', { msg }))
+        }
+      }
+
+      /** 测试 Embedding 连接:实际发一次最小请求,回显模型/维度/延迟或错误。 */
+      const runEmbeddingTest = async () => {
+        if (testingRef.current) return
+        testingRef.current = true
+        setTesting(true)
+        setTestResult(null)
+        try {
+          // 输入框失焦触发的保存都在队列里:等队列清空再测,保证测的是最新配置
+          await queueRef.current
+          const out = await api('/embedding/test', {})
+          applyEmbeddingStatus(out)
+          setTestResult({
+            ok: true,
+            text: t('opt.embeddingTestOk', {
+              model: (out && out.model) || '',
+              dim: (out && out.dim) || 0,
+              ms: (out && out.latencyMs) || 0,
+            }),
+          })
+        } catch (error) {
+          // 测试失败时 payload 里可能带最新状态;先更新再显示原因
+          if (error && error.payload) applyEmbeddingStatus(error.payload)
+          setTestResult({
+            ok: false,
+            text: t('opt.embeddingTestFail', { msg: (error && error.message) || '' }),
+          })
+        } finally {
+          testingRef.current = false
+          setTesting(false)
+        }
+      }
+
+      /** 把时间戳格式化成 HH:MM:SS,给「最近一次请求出错」显示用 */
+      const fmtTime = (at) => {
+        const d = new Date(typeof at === 'number' && Number.isFinite(at) ? at : Date.now())
+        const p = (n) => String(n).padStart(2, '0')
+        return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+      }
+
+      const embeddingFields = () => {
+        const ek = state.embeddingKey || {}
+        const refName = ek.ref || ek.envVar || 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY'
+        const lastErr = state.embeddingLastError
+        const source = typeof ek.source === 'string' ? ek.source : ''
+        const keyStatus =
+          ek.configured === true && source !== ''
+            ? source === 'env'
+              ? t('opt.embeddingKeyEnv', { env: refName })
+              : source === 'project-env' || source === 'user-env'
+                ? t('opt.embeddingKeyDotenv')
+                : t('opt.embeddingKeyStored')
+            : t('opt.embeddingKeyNone')
+        return [
+          ed.embeddingEnabled === true && state.embeddingReady === false
+            ? React.createElement(
+                'div',
+                { className: 'gm-warn' },
+                t('opt.embeddingNotReady') + (state.embeddingReason ? `（${state.embeddingReason}）` : ''),
+              )
+            : null,
+          ed.embeddingEnabled === true && state.embeddingCoolingDown === true
+            ? React.createElement('div', { className: 'gm-warn' }, t('opt.embeddingCooling'))
+            : null,
+          ed.embeddingEnabled === true && lastErr && typeof lastErr.message === 'string'
+            ? React.createElement(
+                'div',
+                { className: 'gm-warn' },
+                t('opt.embeddingLastError', { time: fmtTime(lastErr.at), msg: lastErr.message }),
+              )
+            : null,
+          text('embeddingBaseUrl', t('opt.embeddingBaseUrl'), t('opt.embeddingBaseUrlHint')),
+          text('embeddingModel', t('opt.embeddingModel'), t('opt.embeddingModelHint')),
+          React.createElement(
+            'div',
+            { className: 'gm-optrow gm-optrowTop', key: 'embeddingApiKey' },
+            React.createElement(
+              'span',
+              { className: 'gm-opttext' },
+              React.createElement('span', { className: 'gm-optlabel' }, t('opt.embeddingApiKey')),
+              React.createElement(
+                'span',
+                { className: 'gm-hint' },
+                t('opt.embeddingApiKeyHint', { env: refName }),
+              ),
+              React.createElement('span', { className: 'gm-hint' }, keyStatus),
+            ),
+            React.createElement(
+              'div',
+              { className: 'gm-keyrow' },
+              React.createElement('input', {
+                className: 'gm-input gm-optinput',
+                type: 'password',
+                'data-key': 'embeddingApiKey',
+                autoComplete: 'off',
+                value: keyDraft,
+                placeholder: t('opt.embeddingKeyPlaceholder'),
+                onChange: (e) => setKeyDraft(String(e.target.value || '')),
+              }),
+              React.createElement(
+                'button',
+                {
+                  type: 'button',
+                  className: 'gm-btn',
+                  'data-action': 'embedding-key-save',
+                  disabled: keyDraft.trim() === '',
+                  onClick: saveKey,
+                },
+                t('opt.embeddingKeySave'),
+              ),
+              ek.source === 'file'
+                ? React.createElement(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'gm-btn',
+                      'data-action': 'embedding-key-clear',
+                      onClick: clearKey,
+                    },
+                    t('opt.embeddingKeyClear'),
+                  )
+                : null,
+            ),
+          ),
+          number('embeddingMinScore', t('opt.embeddingMinScore'), t('opt.embeddingMinScoreHint'), 0, 1, 0.01),
+          number(
+            'embeddingDedupeMinScore',
+            t('opt.embeddingDedupeMinScore'),
+            t('opt.embeddingDedupeMinScoreHint'),
+            0,
+            1,
+            0.01,
+          ),
+          number(
+            'embeddingTimeoutMs',
+            t('opt.embeddingTimeoutMs'),
+            t('opt.embeddingTimeoutMsHint'),
+            1000,
+            60000,
+            500,
+          ),
+          number(
+            'embeddingBatchSize',
+            t('opt.embeddingBatchSize'),
+            t('opt.embeddingBatchSizeHint'),
+            1,
+            64,
+            1,
+          ),
+          React.createElement(
+            'div',
+            { className: 'gm-keyrow' },
+            React.createElement(
+              'button',
+              {
+                type: 'button',
+                className: 'gm-btn',
+                'data-action': 'embedding-test',
+                disabled: testing,
+                onClick: runEmbeddingTest,
+              },
+              testing ? t('opt.embeddingTesting') : t('opt.embeddingTest'),
+            ),
+            testResult
+              ? React.createElement(
+                  'span',
+                  { className: testResult.ok ? 'gm-hint' : 'gm-warn' },
+                  testResult.text,
+                )
+              : null,
+          ),
+        ]
+      }
+
       /** 一组配置:标题 + 一句说明 + 若干行。 */
       const group = (key, title, desc, children) =>
         React.createElement(
@@ -2643,6 +3005,11 @@ window.__ModuleLoader__.load({ id: '@xeraph627/dsh-global-memory', factory: (() 
             ? number('recallMinPromptChars', t('opt.recallMinPromptChars'), t('opt.recallMinPromptCharsHint'), 0, 200)
             : null,
           toggle('recallIgnoredEntries', t('opt.recallIgnoredEntries'), t('opt.recallIgnoredEntriesHint')),
+        ]),
+
+        group('embedding', t('opt.group.embedding'), t('opt.group.embeddingDesc'), [
+          toggle('embeddingEnabled', t('opt.embeddingEnabled'), t('opt.embeddingEnabledHint')),
+          ed.embeddingEnabled === true ? embeddingFields() : null,
         ]),
 
         group('organize', t('opt.group.organize'), t('opt.group.organizeDesc'), [

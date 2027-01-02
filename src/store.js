@@ -118,8 +118,11 @@ export class MemoryStore {
    *   运行时改,存一份快照会读到旧值。
    * @param {() => boolean} [deps.allowNewCategories]
    *   是否允许表外的新分类名。开着时新名字会被接受而不是归到兜底。
+   * @param {import('./embedding.js').EmbeddingIndex|null} [deps.embedder]
+   *   可选的向量索引。开启后写入/晋升去重与 memory_search 兜底层改用它;
+   *   请求失败时退回词法。不传保持纯词法行为。
    */
-  constructor({ domain, tables, now = () => Date.now(), categories, allowNewCategories }) {
+  constructor({ domain, tables, now = () => Date.now(), categories, allowNewCategories, embedder = null }) {
     this.domain = domain
     this.tables = tables
     this.now = now
@@ -127,6 +130,8 @@ export class MemoryStore {
     this.categories = typeof categories === 'function' ? categories : () => normalizeCategoryList()
     /** @type {() => boolean} */
     this.allowNewCategories = typeof allowNewCategories === 'function' ? allowNewCategories : () => false
+    /** @type {import('./embedding.js').EmbeddingIndex|null} */
+    this.embedder = embedder || null
   }
 
   /**
@@ -166,6 +171,11 @@ export class MemoryStore {
   /** @returns {any} archive 表句柄 */
   get archive() {
     return this.domain.table(this.tables.archive)
+  }
+
+  /** @returns {any} embeddings 向量缓存表句柄 */
+  get embeddings() {
+    return this.domain.table(this.tables.embeddings || 'embeddings')
   }
 
   /**
@@ -233,7 +243,18 @@ export class MemoryStore {
 
     const into = input?.into === 'organized' ? 'organized' : 'raw'
     const pool = into === 'organized' ? this.listOrganized() : this.listRaw()
-    const dup = findDuplicate(normalized.text, pool)
+    // 去重:embedding 开启且可用时用向量相似度替代词法相似度;
+    // 请求失败/超时退回词法,不让记忆写入因为第三方服务挂了而失效。
+    let dup
+    if (this.embedder && this.embedder.isActive()) {
+      try {
+        dup = await this.embedder.findDuplicate(normalized.text, pool)
+      } catch {
+        dup = findDuplicate(normalized.text, pool)
+      }
+    } else {
+      dup = findDuplicate(normalized.text, pool)
+    }
     if (dup.duplicate) {
       return { ok: false, reason: REJECT.DUPLICATE, detail: { id: dup.match.id, score: Number(dup.match.score.toFixed(3)) } }
     }
@@ -263,27 +284,13 @@ export class MemoryStore {
   }
 
   /**
-   * 检索。先 organized 再 raw。
+   * 检索的公共前半段:确定范围、分类过滤,先做整词子串那一层。
    *
-   * 检索做两层,因为**中文没有词边界,整词子串匹配会大面积漏召回**:
-   *
-   * 1. **整词子串**(先试):查询里每个词都得原样出现在正文里。这层很准,
-   *    对「Easy-Converter」「node --test」这类专有名词和命令最有效。
-   * 2. **词法近似**(兜底):整词一个都没命中时,退到 `src/recall.js` 那套
-   *    bigram + IDF 打分。「记忆插件怎么召回」这种改写查不到原句,但和
-   *    「记忆插件的自动召回功能」共享足够多的 gram,能捞出来。
-   *
-   * 不直接全用近似打分是有意的:整词命中的精度明显更高,而 `memory_search`
-   * 是模型主动调的、明确知道自己要找什么,给它最准的结果比给最全的更有用。
-   *
-   * @param {object} query
-   * @param {string} [query.text] 关键词,空格分隔多词全命中
-   * @param {string} [query.category] 只看某分类
-   * @param {string} [query.scope] organized / raw / all,默认 all
-   * @param {number} [query.limit] 条数上限,默认 20
-   * @returns {{ rows: Array<object>, total: number, scanned: number }}
+   * 整词命中或无需检索(没给关键词)时直接返回 `{ done: result }`;
+   * 否则返回 `{ fallback: ... }`,由同步/异步入口决定兜底层怎么走。
+   * @private
    */
-  search(query = {}) {
+  _prepareSearch(query = {}) {
     const scope = query.scope === 'raw' || query.scope === 'organized' ? query.scope : 'all'
     const limit = Math.max(1, Math.min(200, Math.floor(Number(query.limit) || 20)))
     const terms = typeof query.text === 'string'
@@ -310,9 +317,11 @@ export class MemoryStore {
         return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
       })
       return {
-        rows: filtered.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
-        total: filtered.length,
-        scanned: pool.length,
+        done: {
+          rows: filtered.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
+          total: filtered.length,
+          scanned: pool.length,
+        },
       }
     }
 
@@ -328,13 +337,25 @@ export class MemoryStore {
         return (b.row.updatedAt || 0) - (a.row.updatedAt || 0)
       })
       return {
-        rows: exact.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
-        total: exact.length,
-        scanned: pool.length,
+        done: {
+          rows: exact.slice(0, limit).map(({ row, layer }) => ({ ...row, layer })),
+          total: exact.length,
+          scanned: pool.length,
+        },
       }
     }
 
-    // 第二层:整词一个都没中,退到词法近似打分。
+    /** @type {Map<string, string>} */
+    const layerOf = new Map()
+    for (const item of filtered) if (typeof item.row.id === 'string') layerOf.set(item.row.id, item.layer)
+    return { fallback: { filtered, terms, limit, layerOf, scanned: pool.length } }
+  }
+
+  /**
+   * 词法近似兜底层(第二层)。整词一个都没命中时用 bigram + IDF 打分。
+   * @private
+   */
+  _searchLexicalFallback({ filtered, terms, limit, layerOf, scanned }) {
     const text = terms.join(' ')
     const index = buildIndex(filtered.map((item) => item.row))
     const picked = selectRecall(text, filtered.map((item) => item.row), {
@@ -345,15 +366,69 @@ export class MemoryStore {
       maxChars: Number.MAX_SAFE_INTEGER,
       index,
     })
-    /** @type {Map<string, string>} */
-    const layerOf = new Map()
-    for (const item of filtered) if (typeof item.row.id === 'string') layerOf.set(item.row.id, item.layer)
-
     return {
       rows: picked.rows.map((row) => ({ ...row, layer: layerOf.get(row.id) || 'organized' })),
       total: picked.rows.length,
-      scanned: pool.length,
+      scanned,
     }
+  }
+
+  /**
+   * 检索(同步,纯词法)。先 organized 再 raw。
+   *
+   * 检索做两层,因为**中文没有词边界,整词子串匹配会大面积漏召回**:
+   *
+   * 1. **整词子串**(先试):查询里每个词都得原样出现在正文里。这层很准,
+   *    对「Easy-Converter」「node --test」这类专有名词和命令最有效。
+   * 2. **词法近似**(兜底):整词一个都没命中时,退到 `src/recall.js` 那套
+   *    bigram + IDF 打分。「记忆插件怎么召回」这种改写查不到原句,但和
+   *    「记忆插件的自动召回功能」共享足够多的 gram,能捞出来。
+   *
+   * 不直接全用近似打分是有意的:整词命中的精度明显更高,而 `memory_search`
+   * 是模型主动调的、明确知道自己要找什么,给它最准的结果比给最全的更有用。
+   *
+   * @param {object} query
+   * @param {string} [query.text] 关键词,空格分隔多词全命中
+   * @param {string} [query.category] 只看某分类
+   * @param {string} [query.scope] organized / raw / all,默认 all
+   * @param {number} [query.limit] 条数上限,默认 20
+   * @returns {{ rows: Array<object>, total: number, scanned: number }}
+   */
+  search(query = {}) {
+    const prepared = this._prepareSearch(query)
+    if (prepared.done) return prepared.done
+    return this._searchLexicalFallback(prepared.fallback)
+  }
+
+  /**
+   * 异步检索:整词层与 `search` 完全一致,兜底层在 embedding 可用时走向量,
+   * 不可用(未开启/未配置/请求失败)时退回词法近似。
+   *
+   * 语义兜底返回零条时**不**再跑词法 —— 向量已经给出判断,词法只做服务
+   * 不可用时的兜底,不做第二意见。
+   *
+   * @param {object} query 同 search
+   * @returns {Promise<{ rows: Array<object>, total: number, scanned: number }>}
+   */
+  async searchAsync(query = {}) {
+    const prepared = this._prepareSearch(query)
+    if (prepared.done) return prepared.done
+    const ctx = prepared.fallback
+    if (this.embedder && this.embedder.isActive()) {
+      try {
+        const picked = await this.embedder.search(ctx.terms.join(' '), ctx.filtered.map((item) => item.row), {
+          max: ctx.limit,
+        })
+        return {
+          rows: picked.rows.map((row) => ({ ...row, layer: ctx.layerOf.get(row.id) || 'organized' })),
+          total: picked.rows.length,
+          scanned: ctx.scanned,
+        }
+      } catch {
+        // EmbeddingIndex 内部已经记过错误日志;这里退回词法兜底
+      }
+    }
+    return this._searchLexicalFallback(ctx)
   }
 
   /**
@@ -554,8 +629,18 @@ export class MemoryStore {
 
     // 去重:正式层已经有同一条了就别再塞一遍。用户手动操作更要防这个,
     // 因为重复的正式条目会一起被注入,白白占上下文。
+    // embedding 开启且可用时按向量相似度判,失败退回词法。
     const existing = this.listOrganized()
-    const dup = findDuplicate(normalized.text, existing)
+    let dup
+    if (this.embedder && this.embedder.isActive()) {
+      try {
+        dup = await this.embedder.findDuplicate(normalized.text, existing)
+      } catch {
+        dup = findDuplicate(normalized.text, existing)
+      }
+    } else {
+      dup = findDuplicate(normalized.text, existing)
+    }
     if (dup.duplicate) {
       return { ok: false, reason: REJECT.DUPLICATE, detail: { match: dup.match } }
     }

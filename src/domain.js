@@ -31,6 +31,13 @@ export const RAW_TABLE = 'raw'
 export const ORGANIZED_TABLE = 'organized'
 /** archive 表:被归档的条目,不注入、不参与整理,但可查可恢复。 */
 export const ARCHIVE_TABLE = 'archive'
+/**
+ * embeddings 表:向量缓存。
+ *
+ * 只是派生缓存(key = 端点+模型+正文的 sha256),丢了会自动重算。单独成表
+ * 而不是塞进条目记录,是因为它不参与导入导出、也不该被整理表替换顺手删掉。
+ */
+export const EMBEDDING_TABLE = 'embeddings'
 
 /**
  * 声明领域。**zod 从外面传进来**:这个模块不直接 import 宿主包,
@@ -76,8 +83,23 @@ export function buildDomainSpec({ z }) {
     noInject: z.boolean().optional(),
   })
 
+  const embedding = z.object({
+    /** 缓存键:端点 + 模型 + 正文的 sha256,同时也是表 key */
+    id: z.string(),
+    /** 生成这个向量的模型名,方便诊断 */
+    model: z.string(),
+    /** 向量维度 */
+    dim: z.number(),
+    /** 向量本身(入库前压过精度) */
+    vector: z.array(z.number()),
+    /** 写入/更新时间(毫秒) */
+    updatedAt: z.number(),
+  })
+
   return defineDomain({
     name: DOMAIN_NAME,
+    // 新增的 embeddings 表是可选派生缓存:旧库打开时当成空表,旧版插件
+    // 打开新库也会忽略未声明的表目录,所以不改现有表结构、不升版本。
     version: 1,
     layout: 'per-record',
     // 记忆是派生数据:坏一条不该让整库打不开 —— 挪到旁边、记日志、跳过。
@@ -106,6 +128,7 @@ export function buildDomainSpec({ z }) {
       [RAW_TABLE]: domainTable(entry),
       [ORGANIZED_TABLE]: domainTable(entry),
       [ARCHIVE_TABLE]: domainTable(entry),
+      [EMBEDDING_TABLE]: domainTable(embedding),
     },
   })
 }

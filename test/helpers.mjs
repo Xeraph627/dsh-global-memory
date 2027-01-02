@@ -50,7 +50,7 @@ export function makeTable() {
  * @returns {any} 假 Domain
  */
 export function makeDomain(options = {}) {
-  const names = options.tables || ['raw', 'organized', 'archive']
+  const names = options.tables || ['raw', 'organized', 'archive', 'embeddings']
   /** @type {Map<string, any>} */
   const tables = new Map()
   for (const n of names) tables.set(n, makeTable())

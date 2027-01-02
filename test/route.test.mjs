@@ -55,6 +55,12 @@ async function boot({
   llmProviders,
   llmModels = {},
   llmModelThrows = [],
+  /** 模拟某个宿主版本在 describe() 里也把 secret 字段剥掉的情况 */
+  redactSecretsOnDescribe = false,
+  /** 假 DSH 凭据库初始内容: { 引用名: key } */
+  credentialStore: initialCredentials,
+  /** 不挂载凭据服务(模拟没有 dsh-credentials-local 的环境) */
+  noCredentials = false,
 } = {}) {
   const routes = new Map()
   const tools = new Map()
@@ -76,6 +82,9 @@ async function boot({
   let settingsRevision = 0
   /** 记下每次 mutate 的入参,给「只发白名单字段」的断言用 */
   const mutateCalls = []
+  /** 假 DSH 凭据库(.credentials.yaml 那层的引用 → 值) */
+  const credentialValues = new Map(Object.entries(initialCredentials || {}))
+  const credentialCalls = []
 
   const makeKvTable = () => {
     const map = new Map()
@@ -92,7 +101,7 @@ async function boot({
       update: (k, fn) => map.set(k, fn(map.get(k))),
     }
   }
-  for (const name of ['raw', 'organized', 'archive']) tables[name] = makeKvTable()
+  for (const name of ['raw', 'organized', 'archive', 'embeddings']) tables[name] = makeKvTable()
 
   const globalState = { lastOrganizedAt: 0, organizationGenerations: [] }
   // domain 的真实形状:`table(name)` 取表、`global.get/set` 读全局状态
@@ -155,9 +164,11 @@ async function boot({
         return {
           /** 描述当前命名空间。读的是 settingsValue,写会改它 —— 和真宿主一样往返。 */
           describe() {
+            const value = { ...settingsValue }
+            if (redactSecretsOnDescribe) delete value.embeddingApiKey
             return [
               { ns: 'other-plugin', value: { whatever: 1 }, revision: 0 },
-              { ns: 'global-memory', value: { ...settingsValue }, revision: settingsRevision },
+              { ns: 'global-memory', value, revision: settingsRevision },
             ]
           },
           async mutate(ns, ops, expectedRevision) {
@@ -173,6 +184,37 @@ async function boot({
               if (op.op === 'set' && Array.isArray(op.path)) settingsValue[op.path[0]] = op.value
             }
             settingsRevision += 1
+          },
+        }
+      }
+      if (key === 'credentials') {
+        if (noCredentials) return undefined
+        return {
+          async resolve(ref) {
+            if (credentialValues.has(ref)) return { value: credentialValues.get(ref), source: 'file' }
+            const env = process.env[ref]
+            if (typeof env === 'string' && env.trim() !== '') return { value: env.trim(), source: 'env' }
+            return undefined
+          },
+          async describe(ref) {
+            if (credentialValues.has(ref)) {
+              return { configured: true, source: 'file', writable: true }
+            }
+            const env = process.env[ref]
+            if (typeof env === 'string' && env.trim() !== '') {
+              return { configured: true, source: 'env', writable: true }
+            }
+            return { configured: false, writable: true }
+          },
+          async set(ref, value) {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref)) throw new Error('bad credential ref')
+            if (typeof value !== 'string' || value === '') throw new Error('empty credential')
+            credentialCalls.push({ action: 'set', ref, value })
+            credentialValues.set(ref, value)
+          },
+          async unset(ref) {
+            credentialCalls.push({ action: 'unset', ref })
+            credentialValues.delete(ref)
           },
         }
       }
@@ -219,8 +261,11 @@ async function boot({
     tables,
     llmCalls,
     mutateCalls,
+    credentialCalls,
     /** 当前假 settings 里的值,断言写完之后用 */
     settingsOf: () => ({ ...settingsValue }),
+    /** 当前假凭据库里的内容 */
+    credentialsOf: () => Object.fromEntries(credentialValues),
   }
 }
 
@@ -2213,4 +2258,411 @@ test('/organize/draft 的补充要求超长会截断,不会无限撑大提示词
   assert.ok(m, '要有补充要求段')
   assert.equal(m[1].length, 2000, '截到 2000 字')
   assert.equal(payload.meta.instruction.length, 2000, '回显的也是截断后的')
+})
+
+// ---------- Embedding 语义检索(0.4.2) ----------
+
+/** 假的全局 fetch:模拟 OpenAI 兼容的 /embeddings 响应 */
+function withFakeEmbeddingFetch(handler, fn) {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    const body = init && init.body ? JSON.parse(init.body) : {}
+    calls.push({ url, headers: (init && init.headers) || {}, body })
+    return handler(url, body, calls.length)
+  }
+  return Promise.resolve()
+    .then(() => fn(calls))
+    .finally(() => {
+      globalThis.fetch = original
+    })
+}
+
+function embeddingResponse(inputs, vector = [1, 0, 0]) {
+  const list = Array.isArray(inputs) ? inputs : [inputs]
+  return {
+    ok: true,
+    status: 200,
+    async json() {
+      return { data: list.map((_, index) => ({ index, embedding: vector })) }
+    },
+    async text() {
+      return ''
+    },
+  }
+}
+
+test('/settings/read 回显 embedding 配置但不回传 API Key;Key 状态来自凭据库', async () => {
+  const { routes } = await boot({
+    settingsValue: {
+      embeddingEnabled: true,
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+      embeddingApiKeyRef: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+    },
+    credentialStore: { DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY: 'sk-super-secret' },
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.equal(body.editable.embeddingEnabled, true)
+  assert.equal(body.editable.embeddingBaseUrl, 'https://api.example.com/v1')
+  assert.equal(body.editable.embeddingModel, 'embed-v1')
+  assert.equal(body.editable.embeddingApiKeyRef, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY')
+  assert.equal(body.editable.embeddingApiKey, undefined, 'editable 里不能带 key 字段')
+  assert.equal(body.editable.embeddingMinScore, 0.45)
+  assert.equal(body.editable.embeddingDedupeMinScore, 0.92)
+  assert.equal(body.embeddingReady, true)
+  assert.equal(body.embeddingKey.configured, true)
+  assert.equal(body.embeddingKey.source, 'file')
+  assert.equal(body.embeddingKey.ref, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY')
+  assert.ok(!out.text.includes('sk-super-secret'), '响应正文不能出现 API Key')
+})
+
+test('/settings/read 在凭据库没有时识别同名环境变量兜底', async () => {
+  const old = process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY
+  process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY = 'env-secret-key'
+  try {
+    const { routes } = await boot({
+      settingsValue: {
+        embeddingEnabled: true,
+        embeddingBaseUrl: 'https://api.example.com/v1',
+        embeddingModel: 'embed-v1',
+      },
+    })
+    const out = await call(routes, '/dsh-global-memory-api/settings/read')
+    const body = JSON.parse(out.text)
+    assert.equal(body.embeddingKey.configured, true)
+    assert.equal(body.embeddingKey.source, 'env')
+    assert.equal(body.embeddingKey.envVar, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY')
+    assert.ok(!out.text.includes('env-secret-key'), '环境变量里的 key 也不能回传')
+  } finally {
+    if (old === undefined) delete process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY
+    else process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY = old
+  }
+})
+
+test('/settings/read 未配置 key 时也报状态;未开启时 embeddingReady 为 false', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.embeddingKey.configured, false)
+  assert.equal(body.embeddingKey.source, '')
+  assert.equal(body.embeddingReady, false)
+  assert.match(body.embeddingReason, /未开启/)
+})
+
+test('/settings/write 能保存 embedding 非敏感配置,但绝不接收明文 Key', async () => {
+  const { routes, settingsOf, credentialsOf } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: {
+      patch: {
+        embeddingEnabled: true,
+        embeddingBaseUrl: '  https://api.example.com/v1  ',
+        embeddingModel: ' embed-v1 ',
+        embeddingMinScore: 2,
+        embeddingDedupeMinScore: -3,
+        // 旧客户端可能还在发这个字段:必须被忽略,不能落进配置或凭据库
+        embeddingApiKey: ' sk-new-key ',
+      },
+    },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.ok(!out.text.includes('sk-new-key'), '写完的响应同样不能回显 key')
+  assert.equal(body.editable.embeddingBaseUrl, 'https://api.example.com/v1')
+  assert.equal(body.editable.embeddingModel, 'embed-v1')
+  assert.equal(body.editable.embeddingMinScore, 1, '越界阈值夹回 1')
+  assert.equal(body.editable.embeddingDedupeMinScore, 0, '越界阈值夹回 0')
+  assert.equal(body.embeddingReady, true)
+  assert.equal(settingsOf().embeddingApiKey, undefined, '明文 key 不能写进配置')
+  assert.equal(JSON.stringify(settingsOf()).includes('sk-new-key'), false)
+  assert.deepEqual(credentialsOf(), {}, 'settings/write 不该碰凭据库')
+})
+
+test('/settings/write 只含明文 embeddingApiKey 时直接拒绝(nothing-to-write)', async () => {
+  const { routes, settingsOf } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { embeddingApiKey: 'sk-should-not-write' } },
+  })
+  assert.equal(out.status, 400)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, false)
+  assert.equal(body.error, 'nothing-to-write')
+  assert.equal(JSON.stringify(settingsOf()).includes('sk-should-not-write'), false)
+})
+
+test('/embedding/test 未配置时给出可读原因,不抛 500', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/embedding/test', { method: 'POST', body: {} })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, false)
+  assert.equal(body.error, 'disabled')
+  assert.match(body.message, /未开启/)
+})
+
+test('/embedding/test 实际调用 OpenAI 兼容接口并返回维度与延迟', async () => {
+  await withFakeEmbeddingFetch(
+    (url, body) => embeddingResponse(body.input, [0.5, 0.5, 0.5]),
+    async (calls) => {
+      const { routes } = await boot({
+        settingsValue: {
+          embeddingEnabled: true,
+          embeddingBaseUrl: 'https://api.example.com/v1',
+          embeddingModel: 'embed-v1',
+        },
+        credentialStore: { DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY: 'sk-test' },
+      })
+      const out = await call(routes, '/dsh-global-memory-api/embedding/test', { method: 'POST', body: {} })
+      const body = JSON.parse(out.text)
+      assert.equal(body.ok, true)
+      assert.equal(body.model, 'embed-v1')
+      assert.equal(body.dim, 3)
+      assert.equal(body.apiKeySource, 'file')
+      assert.equal(typeof body.latencyMs, 'number')
+      assert.equal(body.embeddingKey.configured, true, '测试路由也顺手带回最新状态')
+      assert.equal(calls.length, 1)
+      assert.equal(calls[0].url, 'https://api.example.com/v1/embeddings')
+      assert.equal(calls[0].headers.authorization, 'Bearer sk-test')
+      assert.deepEqual(calls[0].body.input, ['连接测试'])
+    },
+  )
+})
+
+test('/embedding/test 服务报错时把原因带回来', async () => {
+  await withFakeEmbeddingFetch(
+    () => ({
+      ok: false,
+      status: 401,
+      async json() {
+        return { error: { message: 'invalid api key' } }
+      },
+      async text() {
+        return JSON.stringify({ error: { message: 'invalid api key' } })
+      },
+    }),
+    async () => {
+      const { routes } = await boot({
+        settingsValue: {
+          embeddingEnabled: true,
+          embeddingBaseUrl: 'https://api.example.com/v1',
+          embeddingModel: 'embed-v1',
+        },
+        credentialStore: { DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY: 'sk-bad' },
+      })
+      const out = await call(routes, '/dsh-global-memory-api/embedding/test', { method: 'POST', body: {} })
+      const body = JSON.parse(out.text)
+      assert.equal(body.ok, false)
+      assert.match(body.message, /HTTP 401: invalid api key/)
+      assert.equal(body.embeddingLastError !== null, true, '失败要能在状态里看到最近错误')
+    },
+  )
+})
+
+test('memory_search 工具:embedding 开启后兜底层走向量', async () => {
+  await withFakeEmbeddingFetch(
+    (url, body) => {
+      const list = Array.isArray(body.input) ? body.input : [body.input]
+      const data = list.map((text, index) => ({
+        index,
+        embedding: text.includes('猫') || text.includes('喵') ? [1, 0] : [0, 1],
+      }))
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { data }
+        },
+        async text() {
+          return ''
+        },
+      }
+    },
+    async (calls) => {
+      const { routes, tools } = await boot({
+        settingsValue: {
+          embeddingEnabled: true,
+          embeddingBaseUrl: 'https://api.example.com/v1',
+          embeddingModel: 'embed-v1',
+          embeddingApiKey: '',
+          embeddingMinScore: 0.4,
+        },
+      })
+      await seedOrganized(routes, [{ text: '小蓝是家里那只布偶猫', category: 'fact' }])
+      const search = tools.get('memory_search')
+      // 冷缓存:第一次调用先走词法兜底并在后台补算向量,等补算落完再查
+      const warm = await search.execute({ text: '完全无关的预热问题' })
+      assert.equal(warm.ok, true)
+      await new Promise((r) => setTimeout(r, 30))
+      const out = await search.execute({ text: '喵星人名字' })
+      assert.equal(out.ok, true)
+      assert.equal(out.total, 1)
+      assert.equal(out.rows[0].text, '小蓝是家里那只布偶猫')
+      assert.ok(calls.length >= 1, '应当真的调用了 embedding 接口')
+    },
+  )
+})
+
+test('/settings/read 带出 embedding 超时/批量默认值,最近错误为空且不在冷却', async () => {
+  const { routes } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.editable.embeddingTimeoutMs, 10000)
+  assert.equal(body.editable.embeddingBatchSize, 16)
+  assert.equal(body.editable.embeddingApiKeyRef, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY')
+  assert.equal(body.embeddingLastError, null)
+  assert.equal(body.embeddingCoolingDown, false)
+  assert.equal(body.editable.embeddingApiKey, undefined)
+})
+
+test('/settings/write 能保存并夹取 embedding 超时与批量', async () => {
+  const { routes, settingsOf } = await boot()
+  const res = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { embeddingTimeoutMs: 5, embeddingBatchSize: 999 } },
+  })
+  const body = JSON.parse(res.text)
+  assert.equal(res.status, 200)
+  assert.equal(body.ok, true)
+  assert.equal(body.editable.embeddingTimeoutMs, 1000, '超时下限 1000ms')
+  assert.equal(body.editable.embeddingBatchSize, 64, '批量上限 64')
+  assert.equal(settingsOf().embeddingTimeoutMs, 1000)
+  assert.equal(settingsOf().embeddingBatchSize, 64)
+
+  const res2 = await call(routes, '/dsh-global-memory-api/settings/write', {
+    method: 'POST',
+    body: { patch: { embeddingTimeoutMs: 5000, embeddingBatchSize: 8 }, revision: body.revision },
+  })
+  const body2 = JSON.parse(res2.text)
+  assert.equal(body2.ok, true)
+  assert.equal(body2.editable.embeddingTimeoutMs, 5000)
+  assert.equal(body2.editable.embeddingBatchSize, 8)
+})
+
+test('/embedding/key 保存 Key 只写进凭据库,不写配置也不回显', async () => {
+  const { routes, settingsOf, credentialsOf, credentialCalls } = await boot()
+  const out = await call(routes, '/dsh-global-memory-api/embedding/key', {
+    method: 'POST',
+    body: { action: 'set', value: ' sk-new-key ' },
+  })
+  assert.equal(out.status, 200)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.ok(!out.text.includes('sk-new-key'), '响应不能回显 key')
+  assert.equal(credentialsOf().DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY, 'sk-new-key', 'key 进了凭据库')
+  assert.equal(credentialCalls.at(-1).action, 'set')
+  assert.equal(JSON.stringify(settingsOf()).includes('sk-new-key'), false, 'key 绝不能进配置')
+  assert.equal(settingsOf().embeddingApiKey, undefined)
+  assert.equal(body.embeddingKey.configured, true)
+  assert.equal(body.embeddingKey.source, 'file')
+})
+
+test('/embedding/key clear 清除凭据库里的 Key,回落到环境变量', async () => {
+  const old = process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY
+  process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY = 'env-key'
+  try {
+    const { routes, credentialsOf } = await boot({
+      credentialStore: { DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY: 'sk-in-store' },
+    })
+    const out = await call(routes, '/dsh-global-memory-api/embedding/key', {
+      method: 'POST',
+      body: { action: 'clear' },
+    })
+    const body = JSON.parse(out.text)
+    assert.equal(out.status, 200)
+    assert.equal(body.ok, true)
+    assert.deepEqual(credentialsOf(), {}, '凭据库里的 key 被清掉')
+    assert.equal(body.embeddingKey.source, 'env')
+    assert.equal(body.embeddingKey.configured, true)
+    assert.ok(!out.text.includes('env-key'))
+    assert.ok(!out.text.includes('sk-in-store'))
+  } finally {
+    if (old === undefined) delete process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY
+    else process.env.DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY = old
+  }
+})
+
+test('/embedding/key 没有凭据服务时返回 503 并提示改用环境变量', async () => {
+  const { routes, settingsOf } = await boot({ noCredentials: true })
+  const out = await call(routes, '/dsh-global-memory-api/embedding/key', {
+    method: 'POST',
+    body: { action: 'set', value: 'sk-new-key' },
+  })
+  assert.equal(out.status, 503)
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, false)
+  assert.equal(body.error, 'credentials-unavailable')
+  assert.match(body.message, /DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY/)
+  assert.equal(JSON.stringify(settingsOf()).includes('sk-new-key'), false)
+})
+
+test('/embedding/key 参数不合法时返回 400', async () => {
+  const { routes } = await boot()
+  const bad = await call(routes, '/dsh-global-memory-api/embedding/key', { method: 'POST', body: { action: 'nope' } })
+  assert.equal(bad.status, 400)
+  const empty = await call(routes, '/dsh-global-memory-api/embedding/key', {
+    method: 'POST',
+    body: { action: 'set', value: '   ' },
+  })
+  assert.equal(empty.status, 400)
+})
+
+test('旧版配置里的明文 embeddingApiKey 自动迁移到凭据库并清空配置', async () => {
+  const { routes, settingsOf, credentialsOf } = await boot({
+    settingsValue: {
+      embeddingEnabled: true,
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+      embeddingApiKey: 'sk-legacy-plain',
+    },
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.ok(!out.text.includes('sk-legacy-plain'), '响应不能出现旧明文 Key')
+  assert.equal(credentialsOf().DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY, 'sk-legacy-plain', '旧 Key 搬进凭据库')
+  assert.equal(settingsOf().embeddingApiKey, '', '配置里的明文已清空')
+  assert.equal(body.embeddingKey.configured, true)
+  assert.equal(body.embeddingKey.source, 'file')
+})
+
+test('宿主 describe() 剥掉 secret 字段时,迁移仍能读到旧 Key 并搬进凭据库', async () => {
+  const { routes, settingsOf, credentialsOf } = await boot({
+    settingsValue: {
+      embeddingEnabled: true,
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+      embeddingApiKey: 'sk-legacy-redacted',
+    },
+    redactSecretsOnDescribe: true,
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.ok(!out.text.includes('sk-legacy-redacted'))
+  assert.equal(credentialsOf().DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY, 'sk-legacy-redacted')
+  assert.equal(settingsOf().embeddingApiKey, '')
+  assert.equal(body.embeddingKey.source, 'file')
+})
+
+test('没有凭据服务时旧版明文 Key 不会被使用,也不回显', async () => {
+  const { routes, settingsOf } = await boot({
+    noCredentials: true,
+    settingsValue: {
+      embeddingEnabled: true,
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+      embeddingApiKey: 'sk-legacy-orphan',
+    },
+  })
+  const out = await call(routes, '/dsh-global-memory-api/settings/read')
+  const body = JSON.parse(out.text)
+  assert.equal(body.ok, true)
+  assert.ok(!out.text.includes('sk-legacy-orphan'))
+  assert.equal(body.embeddingKey.configured, false, '旧明文 Key 不再生效')
+  assert.equal(settingsOf().embeddingApiKey, 'sk-legacy-orphan', '没法迁移时不擅自动配置')
 })

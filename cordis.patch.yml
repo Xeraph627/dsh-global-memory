@@ -83,6 +83,32 @@
         # 默认允许 —— 不注入只是为了省首轮上下文,按话题命中时才出现。
         # 关掉则这些条目只能靠 memory_search 主动查。
         recallIgnoredEntries: true
+        # 向量语义检索(可选):接第三方 OpenAI 兼容 embedding 服务。
+        # 关着(默认)时自动召回、memory_search 兜底层、写入去重都用纯词法;
+        # 打开后改用向量判断,请求失败/超时/配置不全时自动退回词法。
+        # 注意:开启后记忆库正文(补算向量时是候选池里的整库条目)与本轮提问
+        # 都会发给配置的服务(隐私外发,也会消耗该服务的 token)。
+        embeddingEnabled: false
+        # OpenAI 兼容接口地址,例如 https://api.siliconflow.cn/v1
+        # 会自动补 /embeddings(已以它结尾则保留),不会自动补 /v1。留空 = 未就绪。
+        embeddingBaseUrl: ''
+        # embedding 模型名,例如 BAAI/bge-m3。留空 = 未就绪。
+        embeddingModel: ''
+        # API Key 的凭据引用名(环境变量名)。这里只存引用,不存明文 Key:
+        # 真实密钥通过界面保存到 DSH 凭据库($DSH_HOME/.credentials.yaml),
+        # 或由同名环境变量提供。旧版明文字段 embeddingApiKey 会在启动时
+        # 自动迁移进凭据库并清空。
+        embeddingApiKeyRef: DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY
+        # 向量检索与自动召回的余弦相似度阈值(0-1)
+        embeddingMinScore: 0.45
+        # 写入与流水晋升时判重复的余弦相似度阈值(0-1)
+        embeddingDedupeMinScore: 0.92
+        # 单次请求超时(毫秒,1000-60000)。自动召回取查询向量时另封顶 4 秒;
+        # 请求失败后冷却 60 秒,期间直接退回词法检索,改动配置会立刻清掉冷却。
+        embeddingTimeoutMs: 10000
+        # 单批最多送几段文本(1-64)。整批被服务端以 400/413/422 拒绝时会自动
+        # 对半拆开重试。
+        embeddingBatchSize: 16
         # 整类不参与首轮注入的分类名。默认空 = 所有分类都注入。
         # 只影响会话开头自动带上的内容,这些条目照样能被检索到。
         # 注意这里存的是「例外」而不是白名单:新加的分类默认注入,

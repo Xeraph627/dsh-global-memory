@@ -30,7 +30,16 @@ import {
   renderMemoryBlock,
   sanitizeCategoryName,
 } from './src/pure.js'
-import { ARCHIVE_TABLE, DOMAIN_NAME, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
+import { ARCHIVE_TABLE, DOMAIN_NAME, EMBEDDING_TABLE, ORGANIZED_TABLE, RAW_TABLE, buildDomainSpec } from './src/domain.js'
+import {
+  EMBEDDING_BATCH_SIZE,
+  EMBEDDING_DEFAULT_DEDUPE_SCORE,
+  EMBEDDING_DEFAULT_MIN_SCORE,
+  EMBEDDING_ENV_KEY,
+  EMBEDDING_TIMEOUT_MS,
+  EmbeddingIndex,
+  embeddingReasonMessage,
+} from './src/embedding.js'
 import { denyNonLoopback, prepareRememberText, readJsonBody, safeCategory, sendJson, textOfMessage } from './src/http.js'
 import {
   ORGANIZE_INPUT_BUDGET,
@@ -272,6 +281,67 @@ export const Config = z.object({
         '默认允许 —— 不注入只是为了省首轮上下文,按话题命中时才出现;' +
         '关掉则这些条目只能靠 memory_search 主动查。',
     ),
+  embeddingEnabled: z
+    .boolean()
+    .default(false)
+    .volatile()
+    .description(
+      '启用第三方 embedding 语义检索。开启后自动召回、memory_search 兜底层和写入去重改用向量相似度;' +
+        '请求失败或超时自动退回词法检索。开启后会把记忆库正文(按候选池补算向量时可能是整库条目)与本轮提问发往配置的 embedding 服务,属于隐私外发。',
+    ),
+  embeddingBaseUrl: z
+    .string()
+    .default('')
+    .volatile()
+    .description('OpenAI 兼容的 embedding 服务地址,例如 https://api.openai.com/v1;插件会自动拼接 /embeddings。'),
+  embeddingModel: z
+    .string()
+    .default('')
+    .volatile()
+    .description('embedding 模型名,例如 text-embedding-3-small、BAAI/bge-m3。'),
+  embeddingApiKeyRef: z
+    .string()
+    .role('credential-ref')
+    .default(EMBEDDING_ENV_KEY)
+    .volatile()
+    .description(
+      'embedding 服务的 API Key 引用名(环境变量名)。配置文件只存这个引用,真实密钥保存在 ' +
+        'DSH 凭据库($DSH_HOME/.credentials.yaml)或同名环境变量里;界面保存 Key 时写入凭据库,不会写进配置文件。',
+    ),
+  embeddingApiKey: z
+    .string()
+    .default('')
+    .volatile()
+    .role('secret')
+    .description(
+      '已废弃:旧版本曾把明文 Key 写在这里。现在只用于启动时自动迁移到 DSH 凭据库并把这里清空,请勿再填写;' +
+        '新密钥请通过界面保存(写入凭据库)或设置环境变量。',
+    ),
+  embeddingMinScore: z
+    .number()
+    .default(EMBEDDING_DEFAULT_MIN_SCORE)
+    .volatile()
+    .description('语义召回的余弦相似度阈值(0-1)。不同模型分数分布不同,按实际效果微调。'),
+  embeddingDedupeMinScore: z
+    .number()
+    .default(EMBEDDING_DEFAULT_DEDUPE_SCORE)
+    .volatile()
+    .description('写入与晋升去重时的余弦相似度阈值(0-1)。达到它才判为重复。'),
+  embeddingTimeoutMs: z
+    .number()
+    .default(EMBEDDING_TIMEOUT_MS)
+    .volatile()
+    .description(
+      '单次 embedding 请求的超时时间(毫秒,1000-60000)。' +
+        '自动召回取查询向量时另有一个更短的上限(4 秒);请求失败后会冷却 60 秒并退回词法检索。',
+    ),
+  embeddingBatchSize: z
+    .number()
+    .default(EMBEDDING_BATCH_SIZE)
+    .volatile()
+    .description(
+      '一次 embedding 请求最多送多少段文本(1-64)。批次太大被服务端拒绝(400/413/422)时会自动对半拆开重试。',
+    ),
 })
 
 /**
@@ -313,6 +383,17 @@ function unwrapConfigValue(value) {
     }
   }
   return value
+}
+
+/**
+ * 把用户填的凭据引用名校验成合法环境变量名(DSH 凭据引用的语法)。
+ * 不合法就返回空串,由调用方回落到默认引用名。
+ * @param {unknown} value 候选引用名
+ * @returns {string}
+ */
+function normalizeCredentialRefName(value) {
+  const raw = typeof value === 'string' ? value.trim() : ''
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(raw) ? raw : ''
 }
 
 /**
@@ -386,6 +467,29 @@ export function readConfig(config) {
     })(),
     // 标了不首轮注入的条目,自动召回要不要带上
     recallIgnoredEntries: get('recallIgnoredEntries') !== false,
+    // 第三方 embedding 语义检索(OpenAI 兼容端点)。默认关,开着也要地址/模型配好才生效。
+    embeddingEnabled: get('embeddingEnabled') === true,
+    embeddingBaseUrl: typeof get('embeddingBaseUrl') === 'string' ? get('embeddingBaseUrl').trim() : '',
+    embeddingModel: typeof get('embeddingModel') === 'string' ? get('embeddingModel').trim() : '',
+    embeddingApiKeyRef: normalizeCredentialRefName(get('embeddingApiKeyRef')) || EMBEDDING_ENV_KEY,
+    // 旧版明文 Key 字段:只给启动迁移用,新代码不再把它当生效 Key,也不往这里写。
+    embeddingApiKey: typeof get('embeddingApiKey') === 'string' ? get('embeddingApiKey').trim() : '',
+    embeddingMinScore: (() => {
+      const n = Number(get('embeddingMinScore'))
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : EMBEDDING_DEFAULT_MIN_SCORE
+    })(),
+    embeddingDedupeMinScore: (() => {
+      const n = Number(get('embeddingDedupeMinScore'))
+      return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : EMBEDDING_DEFAULT_DEDUPE_SCORE
+    })(),
+    embeddingTimeoutMs: (() => {
+      const n = Number(get('embeddingTimeoutMs'))
+      return Number.isFinite(n) && n > 0 ? Math.max(1000, Math.min(60000, Math.floor(n))) : EMBEDDING_TIMEOUT_MS
+    })(),
+    embeddingBatchSize: (() => {
+      const n = Number(get('embeddingBatchSize'))
+      return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(64, Math.floor(n))) : EMBEDDING_BATCH_SIZE
+    })(),
   }
 }
 
@@ -409,10 +513,20 @@ export function apply(ctx, config) {
     try {
       const settings = ctx.get('settings')
       if (settings === undefined || settings === null) return false
-      const rows = settings.describe({ redactSecrets: true })
+      // 这里故意不带 redactSecrets:embeddingApiKey 是 role('secret'),脱敏后的值
+      // 里没有它,重读会把刚在界面填好的 key 清空。宿主内进程读原值,但
+      // 我们从不把 key 回传给客户端(/settings/read 只报是否已配置)。
+      const rows = settings.describe()
       const mine = Array.isArray(rows) ? rows.find((row) => String(row?.ns) === name) : undefined
       if (mine === undefined || mine.value === undefined) return false
-      Object.assign(cfg, readConfig(mine.value))
+      const next = readConfig(mine.value)
+      // 万一某版宿主在 describe() 里也把 secret 字段剥掉了,读回来的值里
+      // 根本不会有 embeddingApiKey 这个键 —— 这时保留内存里已有的 key,
+      // 别让它被清空(也不能拿占位串覆盖)。
+      if (!Object.prototype.hasOwnProperty.call(mine.value, 'embeddingApiKey')) {
+        next.embeddingApiKey = cfg.embeddingApiKey
+      }
+      Object.assign(cfg, next)
       return true
     } catch (error) {
       logger.warn?.(`[${name}] 重新读取配置失败,沿用旧值`, error)
@@ -420,11 +534,164 @@ export function apply(ctx, config) {
     }
   }
 
+  /**
+   * 取 DSH 凭据服务(可选)。密钥存在 $DSH_HOME/.credentials.yaml 或环境变量里,
+   * 配置文件只放引用名(embeddingApiKeyRef),不落明文。
+   */
+  function getCredentials() {
+    try {
+      const credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : undefined
+      return credentials && typeof credentials === 'object' ? credentials : null
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * 解析当前 embedding API Key。优先走 DSH 凭据服务(凭据库 > 环境变量 > .env),
+   * 没有凭据服务时退回 process.env[ref]。结果只放内存,不写配置/不回传前端。
+   * @returns {Promise<{ value: string, source: string }>}
+   */
+  async function resolveEmbeddingKey() {
+    const ref = normalizeCredentialRefName(cfg.embeddingApiKeyRef) || EMBEDDING_ENV_KEY
+    const credentials = getCredentials()
+    if (credentials && typeof credentials.resolve === 'function') {
+      try {
+        const hit = await credentials.resolve(ref)
+        const value = hit && typeof hit.value === 'string' ? hit.value : ''
+        if (value !== '') {
+          return { value, source: typeof hit.source === 'string' && hit.source !== '' ? hit.source : 'file' }
+        }
+        return { value: '', source: '' }
+      } catch (error) {
+        logger.warn?.(
+          `[${name}] 读取 embedding 凭据失败,尝试环境变量: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+    const envValue = typeof process.env[ref] === 'string' ? process.env[ref].trim() : ''
+    return { value: envValue, source: envValue !== '' ? 'env' : '' }
+  }
+
+  /** @type {Promise<boolean> | null} 正在进行的旧明文 Key 迁移 */
+  let migratingLegacyKey = null
+
+  /**
+   * 旧版本把 API Key 明文写进过配置(embeddingApiKey 字段)。发现就搬到 DSH 凭据库,
+   * 成功后把配置里的明文清空 —— 凭据文件受 DSH 保护,配置文件不该留密钥。
+   * @returns {Promise<boolean>} 是否已处理(没有旧值也算成功)
+   */
+  function migrateLegacyEmbeddingKey() {
+    const legacy = typeof cfg.embeddingApiKey === 'string' ? cfg.embeddingApiKey.trim() : ''
+    if (legacy === '') return Promise.resolve(true)
+    if (migratingLegacyKey) return migratingLegacyKey
+    const run = (async () => {
+      const ref = normalizeCredentialRefName(cfg.embeddingApiKeyRef) || EMBEDDING_ENV_KEY
+      const credentials = getCredentials()
+      if (!credentials || typeof credentials.set !== 'function') {
+        logger.warn?.(
+          `[${name}] 配置文件里有明文 embeddingApiKey,但当前没有可用的凭据服务,无法自动迁移;请把密钥移到环境变量 ${ref} 或 $DSH_HOME/.credentials.yaml,并清空配置里的 embeddingApiKey`,
+        )
+        return false
+      }
+      try {
+        let alreadyStored = false
+        if (typeof credentials.describe === 'function') {
+          try {
+            const info = await credentials.describe(ref)
+            alreadyStored = Boolean(info && info.configured === true && info.source === 'file')
+          } catch {
+            alreadyStored = false
+          }
+        }
+        if (!alreadyStored) await credentials.set(ref, legacy)
+        // 凭据已经安全落盘后再清配置里的明文;清空失败也不能再按明文用
+        const settings = ctx.get('settings')
+        if (settings && typeof settings.mutate === 'function') {
+          try {
+            await settings.mutate(name, [{ op: 'set', path: ['embeddingApiKey'], value: '' }])
+          } catch (error) {
+            logger.warn?.(
+              `[${name}] 清空配置里的明文 embeddingApiKey 失败,请手动删除该项: ${error instanceof Error ? error.message : String(error)}`,
+            )
+          }
+        }
+        cfg.embeddingApiKey = ''
+        logger.info?.(`[${name}] 已把配置里的明文 embeddingApiKey 迁移到凭据引用 ${ref},配置里的明文已清空`)
+        return true
+      } catch (error) {
+        logger.warn?.(
+          `[${name}] 迁移配置里的明文 embeddingApiKey 失败: ${error instanceof Error ? error.message : String(error)}`,
+        )
+        return false
+      }
+    })()
+    migratingLegacyKey = run.finally(() => {
+      migratingLegacyKey = null
+    })
+    return migratingLegacyKey
+  }
+
   /** @type {MemoryStore|null} */
   let store = null
   /** 打开失败的原因:工具要报出可读的错,而不是静默失效 */
   let storeError = ''
   const limiter = new WriteLimiter(cfg.maxWritesPerTurn)
+
+  /**
+   * 向量索引服务。即使存储还没打开也能构造 —— 它到真正要用时才通过
+   * getTable 取 embeddings 表;isActive()/settings() 只读配置,给界面状态用。
+   * Key 通过 resolveKey 异步解析(走 DSH 凭据服务),不进配置文件。
+   */
+  const embedder = new EmbeddingIndex({
+    getConfig: () => ({
+      enabled: cfg.embeddingEnabled,
+      baseUrl: cfg.embeddingBaseUrl,
+      model: cfg.embeddingModel,
+      minScore: cfg.embeddingMinScore,
+      dedupeMinScore: cfg.embeddingDedupeMinScore,
+      timeoutMs: cfg.embeddingTimeoutMs,
+      batchSize: cfg.embeddingBatchSize,
+    }),
+    resolveKey: () => resolveEmbeddingKey(),
+    getTable: () => (store === null ? null : store.embeddings),
+    logger,
+  })
+
+  // 启动时顺手把旧版明文 Key 迁移走(不阻塞插件启动;失败会在下次 /settings/read 重试)
+  migrateLegacyEmbeddingKey().catch(() => {})
+
+  /**
+   * 给界面看的 embedding 状态(不含 key 本身)。
+   *
+   * Key 来源与就绪状态统一用 embedder.settings() 的结果,避免这里和
+   * EmbeddingIndex 各算一遍走偏;另外带上最近一次请求错误和是否在冷却期,
+   * 让「连接测试能通但实际召回一直降级」这种情况在界面上看得见。
+   * 调用前须先 await embedder.refreshSettings(),保证凭据是刚解析的。
+   * @returns {{
+   *   embeddingKey: { configured: boolean, source: string, envVar: string, ref: string },
+   *   embeddingReady: boolean, embeddingReason: string,
+   *   embeddingLastError: { message: string, at: number } | null,
+   *   embeddingCoolingDown: boolean,
+   * }}
+   */
+  function embeddingStatus() {
+    const settings = embedder.settings()
+    const source = settings.apiKeySource
+    const ref = normalizeCredentialRefName(cfg.embeddingApiKeyRef) || EMBEDDING_ENV_KEY
+    return {
+      embeddingKey: {
+        configured: source !== '' && settings.apiKey !== '',
+        source,
+        envVar: ref,
+        ref,
+      },
+      embeddingReady: settings.ready,
+      embeddingReason: settings.ready ? '' : embeddingReasonMessage(settings.reason),
+      embeddingLastError: embedder.lastError ? { ...embedder.lastError } : null,
+      embeddingCoolingDown: embedder.isCoolingDown(),
+    }
+  }
 
   /**
    * 每个 session 的注入快照:`sessionId -> text`。
@@ -453,10 +720,16 @@ export function apply(ctx, config) {
       ctx.effect(() => () => { domain.close().catch(() => {}) }, `${name}: domain`)
       store = new MemoryStore({
         domain,
-        tables: { raw: RAW_TABLE, organized: ORGANIZED_TABLE, archive: ARCHIVE_TABLE },
+        tables: {
+          raw: RAW_TABLE,
+          organized: ORGANIZED_TABLE,
+          archive: ARCHIVE_TABLE,
+          embeddings: EMBEDDING_TABLE,
+        },
         // 传函数而不是数组:分类能在设置页运行时改,store 每次校验都读当前值。
         categories: () => cfg.categories,
         allowNewCategories: () => cfg.allowNewCategories,
+        embedder,
       })
       storeError = ''
       logger.info?.(`[${name}] 记忆库已打开 (${DOMAIN_NAME})`)
@@ -601,7 +874,8 @@ export function apply(ctx, config) {
       async execute(args) {
         try {
           const s = await needStore()
-          const found = s.search(args)
+          // 异步检索:整词层不变,兜底层在 embedding 可用时走向量、否则退回词法。
+          const found = await s.searchAsync(args)
           const lines = found.rows.map(
             (r, i) => `${i + 1}. [${r.category}] ${r.text}  — id=${r.id} (${r.layer})`,
           )
@@ -1355,6 +1629,30 @@ export function apply(ctx, config) {
         return out
       },
       recallIgnoredEntries: (v) => v !== false,
+      // Embedding 语义检索。API Key 单独允许写入但从不回传;留空字符串 = 清除
+      // 配置里的 key(之后若设了环境变量则回落到环境变量)。
+      embeddingEnabled: (v) => v === true,
+      embeddingBaseUrl: (v) => (typeof v === 'string' ? v.trim().slice(0, 500) : ''),
+      embeddingModel: (v) => (typeof v === 'string' ? v.trim().slice(0, 200) : ''),
+      // 只允许改凭据引用名;API Key 本身绝不走 settings/write(不进配置文件),
+      // 由 /embedding/key 写进 DSH 凭据库。
+      embeddingApiKeyRef: (v) => normalizeCredentialRefName(v) || EMBEDDING_ENV_KEY,
+      embeddingMinScore: (v) => {
+        const n = Number(v)
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : EMBEDDING_DEFAULT_MIN_SCORE
+      },
+      embeddingDedupeMinScore: (v) => {
+        const n = Number(v)
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : EMBEDDING_DEFAULT_DEDUPE_SCORE
+      },
+      embeddingTimeoutMs: (v) => {
+        const n = Number(v)
+        return Number.isFinite(n) && n > 0 ? Math.max(1000, Math.min(60000, Math.floor(n))) : EMBEDDING_TIMEOUT_MS
+      },
+      embeddingBatchSize: (v) => {
+        const n = Number(v)
+        return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(64, Math.floor(n))) : EMBEDDING_BATCH_SIZE
+      },
     }
 
     /**
@@ -1399,6 +1697,15 @@ export function apply(ctx, config) {
       recallIgnoredEntries: cfg.recallIgnoredEntries,
       // Set 转数组给 JSON 用
       noInjectCategories: [...cfg.noInjectCategories],
+      // Embedding 语义检索(不含 API Key:key 只报状态,值永远不出宿主)。
+      embeddingEnabled: cfg.embeddingEnabled,
+      embeddingBaseUrl: cfg.embeddingBaseUrl,
+      embeddingModel: cfg.embeddingModel,
+      embeddingApiKeyRef: cfg.embeddingApiKeyRef,
+      embeddingMinScore: cfg.embeddingMinScore,
+      embeddingDedupeMinScore: cfg.embeddingDedupeMinScore,
+      embeddingTimeoutMs: cfg.embeddingTimeoutMs,
+      embeddingBatchSize: cfg.embeddingBatchSize,
     })
 
     ctx.effect(
@@ -1407,12 +1714,18 @@ export function apply(ctx, config) {
           // 先重读一次,保证界面显示的是文件里真正生效的值,
           // 而不是插件启动那一刻的快照。
           refreshConfig()
+          // 旧版明文 Key 先迁到凭据库再回报状态;凭据(含环境变量)每次重新解析
+          await migrateLegacyEmbeddingKey()
+          await embedder.refreshSettings()
           return {
             body: {
               ok: true,
               ns: name,
               // 可改项
               editable: editableSnapshot(),
+              // Embedding API Key 的状态(是否已配置、来源是配置还是环境变量),
+              // 不包含 key 本身 —— role('secret') 的字段不进任何回传。
+              ...embeddingStatus(),
               revision: readRevision().revision,
               // 分类表单独给:它是个数组,和标量开关混在一起前端不好处理
               categories: cfg.categories,
@@ -1464,12 +1777,15 @@ export function apply(ctx, config) {
           // 改完立刻让运行时看到新值,不然界面显示已保存、行为却没变。
           const refreshed = refreshConfig()
           limiter.setMax(cfg.maxWritesPerTurn)
+          await migrateLegacyEmbeddingKey()
+          await embedder.refreshSettings()
 
           return {
             body: {
               ok: true,
               refreshed,
               editable: editableSnapshot(),
+              ...embeddingStatus(),
               // 分类表也可能被改过,跟着回传,前端好更新分组
               categories: cfg.categories,
               // 写完必须回传新 revision:下一次保存要用它,否则乐观锁必冲突
@@ -1540,6 +1856,72 @@ export function apply(ctx, config) {
           return { body: { ok: true, providers, defaultSelection } }
         }),
       `${name}: route/settings-models`,
+    )
+
+    // --- Embedding API Key 的保存/清除 ---
+    //
+    // Key 绝不写进 cordis.patch.yml:配置里只保存引用名(embeddingApiKeyRef),
+    // 真实密钥交给 DSH 的 credentials 服务落进受保护的 $DSH_HOME/.credentials.yaml
+    // (或由同名环境变量提供)。响应只回状态,不回传 key。
+    ctx.effect(
+      () =>
+        route(webServer, '/embedding/key', async (body) => {
+          refreshConfig()
+          const action = typeof body?.action === 'string' ? body.action : ''
+          if (action !== 'set' && action !== 'clear') {
+            return { status: 400, body: { ok: false, error: 'bad-action' } }
+          }
+          const credentials = getCredentials()
+          if (!credentials || typeof credentials.set !== 'function' || typeof credentials.unset !== 'function') {
+            const ref = normalizeCredentialRefName(cfg.embeddingApiKeyRef) || EMBEDDING_ENV_KEY
+            return {
+              status: 503,
+              body: {
+                ok: false,
+                error: 'credentials-unavailable',
+                message: `当前 DSH 没有挂载凭据服务,无法保存 API Key;请改用环境变量 ${ref} 提供`,
+              },
+            }
+          }
+          const ref = normalizeCredentialRefName(cfg.embeddingApiKeyRef) || EMBEDDING_ENV_KEY
+          try {
+            if (action === 'set') {
+              const value = typeof body?.value === 'string' ? body.value.trim().slice(0, 500) : ''
+              if (value === '') return { status: 400, body: { ok: false, error: 'empty-key' } }
+              await credentials.set(ref, value)
+            } else {
+              await credentials.unset(ref)
+            }
+          } catch (error) {
+            return {
+              status: 500,
+              body: {
+                ok: false,
+                error: 'credential-write-failed',
+                message: error instanceof Error ? error.message : String(error),
+              },
+            }
+          }
+          await embedder.refreshSettings()
+          return { body: { ok: true, ...embeddingStatus() } }
+        }),
+      `${name}: route/embedding-key`,
+    )
+
+    // --- Embedding 连接测试:给选项页的「测试连接」按钮用 ---
+    //
+    // 实际发一次最小请求,回维度/延迟/Key 来源,方便填完地址和模型后当场确认。
+    // 先 refreshConfig(),保证刚在界面保存的值立刻生效、不用重启。
+    ctx.effect(
+      () =>
+        route(webServer, '/embedding/test', async () => {
+          refreshConfig()
+          await migrateLegacyEmbeddingKey()
+          await embedder.refreshSettings()
+          const result = await embedder.test()
+          return { body: { ...result, ...embeddingStatus() } }
+        }),
+      `${name}: route/embedding-test`,
     )
 
     // --- 回滚到某一代整理结果 ---
@@ -2010,12 +2392,37 @@ export function apply(ctx, config) {
           .filter((row) => allowIgnored || row.noInject !== true)
         if (pool.length === 0) return decision
 
-        const picked = selectRecall(query, pool, {
-          max: cfg.recallMaxResults,
-          minScore: cfg.recallMinScore,
-          maxChars: RECALL_DEFAULT_MAX_CHARS,
-          index: buildIndex(pool),
-        })
+        // 相关性判断:embedding 开启且可用时走向量(替代词法);向量请求失败/
+        // 超时/配置不全时退回词法。向量成功但没够阈值的条目时不再跑词法 ——
+        // 「向量替代词法」只在不可用时兜底,不是两边取并集。
+        let picked
+        if (embedder.isActive()) {
+          try {
+            picked = await embedder.recall(query, pool, {
+              max: cfg.recallMaxResults,
+              maxChars: RECALL_DEFAULT_MAX_CHARS,
+              minScore: cfg.embeddingMinScore,
+              signal,
+            })
+          } catch {
+            // EmbeddingIndex 已记过错误日志;退回词法
+            picked = selectRecall(query, pool, {
+              max: cfg.recallMaxResults,
+              minScore: cfg.recallMinScore,
+              maxChars: RECALL_DEFAULT_MAX_CHARS,
+              index: buildIndex(pool),
+            })
+          }
+        } else {
+          picked = selectRecall(query, pool, {
+            max: cfg.recallMaxResults,
+            minScore: cfg.recallMinScore,
+            maxChars: RECALL_DEFAULT_MAX_CHARS,
+            index: buildIndex(pool),
+          })
+        }
+        // 等待 embedding 请求期间本轮可能已被取消,别往已取消的回合里塞消息。
+        if (signal?.aborted) return decision
         if (picked.rows.length === 0) return decision
 
         const text = renderRecallBlock(picked.rows, {

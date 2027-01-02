@@ -195,8 +195,17 @@ function settingsReadResponse(overrides = {}) {
       recallMinPromptChars: 4,
       recallIgnoredEntries: true,
       noInjectCategories: [],
+      // Embedding 语义检索。默认关着,和宿主 Config 一致。
+      embeddingEnabled: false,
+      embeddingBaseUrl: '',
+      embeddingModel: '',
+      embeddingMinScore: 0.45,
+      embeddingDedupeMinScore: 0.92,
       ...overrides,
     },
+    embeddingKey: { configured: false, source: '', envVar: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY' },
+    embeddingReady: false,
+    embeddingReason: 'embedding 语义检索未开启',
     locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
     nextSessionOnly: ['injectBudgetChars'],
   })
@@ -3432,4 +3441,455 @@ test('AI 整理:全部未改动时隐藏后给一句话,不是空白', async () 
   const text = textOf(tree)
   assert.ok(text.includes('没有改动任何条目'), '要说明这次没改动,而不是让人以为草稿空了')
   assert.ok(text.includes('显示未改动（1）'), '还能切回显示')
+})
+
+// ---------- Embedding 语义检索选项(0.4.2) ----------
+
+/** 构造带 embedding 状态的 settings/read 应答(可覆盖顶层字段) */
+function embeddingReadResponse({ editable = {}, top = {} } = {}) {
+  const base = {
+    ok: true,
+    ns: 'global-memory',
+    revision: 0,
+    editable: {
+      autoMemory: false,
+      injectBudgetChars: 4000,
+      maxWritesPerTurn: 3,
+      hintEnabled: false,
+      autoRecall: false,
+      recallMaxResults: 3,
+      recallMinScore: 0.25,
+      recallMinPromptChars: 4,
+      recallIgnoredEntries: true,
+      noInjectCategories: [],
+      embeddingEnabled: true,
+      embeddingBaseUrl: 'https://api.example.com/v1',
+      embeddingModel: 'embed-v1',
+      embeddingMinScore: 0.45,
+      embeddingDedupeMinScore: 0.92,
+      embeddingTimeoutMs: 10000,
+      embeddingBatchSize: 16,
+      embeddingApiKeyRef: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+      ...editable,
+    },
+    embeddingKey: {
+      configured: true,
+      source: 'file',
+      envVar: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+      ref: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+    },
+    embeddingReady: true,
+    embeddingReason: '',
+    embeddingLastError: null,
+    embeddingCoolingDown: false,
+    locked: { allowLanAccess: false, configFile: 'cordis.patch.yml', configKey: 'allowLanAccess' },
+    nextSessionOnly: ['injectBudgetChars'],
+    ...top,
+  }
+  return jsonResponse(200, base)
+}
+
+test('选项:embedding 开关关闭时不显示详细配置,打开才展开', async () => {
+  const writes = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse({ editable: { embeddingEnabled: false }, top: { embeddingReady: false } })
+      if (url.includes('/settings/write')) {
+        const patch = JSON.parse(init.body).patch
+        writes.push(patch)
+        return embeddingReadResponse({ editable: { embeddingEnabled: patch.embeddingEnabled === true } })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const text = textOf(tree)
+  assert.ok(text.includes('语义检索（Embedding）'), '要有语义检索分组')
+  assert.ok(text.includes('启用 Embedding 语义检索'), '要有开关')
+  assert.ok(!text.includes('服务地址（OpenAI 兼容）'), '关闭时不展开地址输入')
+  assert.equal(find(tree, (n) => n.props && n.props['data-key'] === 'embeddingBaseUrl').length, 0)
+
+  const toggle = find(tree, (n) => n.props && n.props['data-key'] === 'embeddingEnabled')[0]
+  assert.ok(toggle, '要有 embeddingEnabled 开关')
+  await toggle.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  tree = React.render(section.Component({ close() {} }))
+  assert.equal(
+    find(tree, (n) => n.props && n.props['data-key'] === 'embeddingBaseUrl').length,
+    1,
+    '状态更新后要展开, writes=' + JSON.stringify(writes),
+  )
+})
+
+test('选项:embedding 展开后显示字段,Key 输入框是密码框且不回显旧值', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse()
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  const tree = React.render(section.Component({ close() {} }))
+  const text = textOf(tree)
+  assert.ok(text.includes('服务地址（OpenAI 兼容）'))
+  assert.ok(text.includes('Embedding 模型'))
+  assert.ok(text.includes('语义召回的相似度阈值'))
+  assert.ok(text.includes('语义去重阈值'))
+  assert.ok(text.includes('单次请求超时（毫秒）'))
+  assert.ok(text.includes('每批条数'))
+  assert.equal(find(tree, (n) => n.props && n.props['data-key'] === 'embeddingTimeoutMs').length, 1)
+  assert.equal(find(tree, (n) => n.props && n.props['data-key'] === 'embeddingBatchSize').length, 1)
+  assert.ok(text.includes('已配置（保存在 DSH 凭据库）'), '状态要显示 key 已配置但绝不显示值')
+
+  const keyInput = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingApiKey')[0]
+  assert.ok(keyInput, '要有 API Key 输入框')
+  assert.equal(keyInput.props.type, 'password')
+  assert.equal(keyInput.props.value, '', '旧 key 不能回显到输入框')
+  assert.equal(find(tree, (n) => n.props['data-action'] === 'embedding-key-clear').length, 1, '来自配置文件的 key 可清除')
+})
+
+test('选项:填写 API Key 点保存只调 /embedding/key,不写配置也不显示明文', async () => {
+  const writes = []
+  const keyCalls = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse()
+      if (url.includes('/embedding/key')) {
+        const body = JSON.parse(init.body)
+        keyCalls.push(body)
+        return jsonResponse(200, {
+          ok: true,
+          embeddingKey: {
+            configured: body.action === 'set',
+            source: body.action === 'set' ? 'file' : '',
+            envVar: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+            ref: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY',
+          },
+          embeddingReady: true,
+          embeddingReason: '',
+        })
+      }
+      if (url.includes('/settings/write')) {
+        writes.push(JSON.parse(init.body))
+        return embeddingReadResponse()
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const input = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingApiKey')[0]
+  input.props.onChange({ target: { value: 'sk-fresh-key' } })
+  await new Promise((r) => setTimeout(r, 5))
+
+  tree = React.render(section.Component({ close() {} }))
+  const saveBtn = find(tree, (n) => n.props['data-action'] === 'embedding-key-save')[0]
+  assert.ok(saveBtn)
+  await saveBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+
+  assert.equal(writes.length, 0, '保存 Key 不能走 settings/write(会把明文写进 cordis.patch.yml)')
+  assert.deepEqual(keyCalls, [{ action: 'set', value: 'sk-fresh-key' }])
+  tree = React.render(section.Component({ close() {} }))
+  const after = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingApiKey')[0]
+  assert.equal(after.props.value, '', '保存成功后清空密码框草稿')
+  assert.ok(!textOf(tree).includes('sk-fresh-key'), '界面不显示明文')
+})
+
+test('选项:清除 Key 调 /embedding/key 的 clear,并更新状态', async () => {
+  const keyCalls = []
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse()
+      if (url.includes('/embedding/key')) {
+        keyCalls.push(JSON.parse(init.body))
+        return jsonResponse(200, {
+          ok: true,
+          embeddingKey: { configured: false, source: '', envVar: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY', ref: 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY' },
+          embeddingReady: true,
+          embeddingReason: '',
+        })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const clearBtn = find(tree, (n) => n.props['data-action'] === 'embedding-key-clear')[0]
+  assert.ok(clearBtn)
+  await clearBtn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  assert.deepEqual(keyCalls, [{ action: 'clear' }])
+  tree = React.render(section.Component({ close() {} }))
+  assert.ok(textOf(tree).includes('当前状态:未配置'), '清除后状态要更新')
+})
+
+test('选项:点测试连接调用 /embedding/test 并显示维度延迟或失败原因', async () => {
+  let mode = 'ok'
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse()
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      if (url.includes('/embedding/test')) {
+        if (mode === 'ok') {
+          return jsonResponse(200, { ok: true, model: 'embed-v1', dim: 1536, latencyMs: 123, apiKeySource: 'config' })
+        }
+        return jsonResponse(200, { ok: false, error: 'request-failed', message: 'boom' })
+      }
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const btn = find(tree, (n) => n.props['data-action'] === 'embedding-test')[0]
+  assert.ok(btn, '要有测试连接按钮')
+  await btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  tree = React.render(section.Component({ close() {} }))
+  let text = textOf(tree)
+  assert.ok(text.includes('连接成功:embed-v1 · 1536 维 · 123ms'), `要显示测试结果: ${text}`)
+  assert.ok(!text.includes('连接失败'), '成功时不该显示失败')
+
+  mode = 'fail'
+  const btn2 = find(tree, (n) => n.props['data-action'] === 'embedding-test')[0]
+  await btn2.props.onClick()
+  await new Promise((r) => setTimeout(r, 15))
+  tree = React.render(section.Component({ close() {} }))
+  text = textOf(tree)
+  assert.ok(text.includes('连接失败:boom'), `失败要显示原因: ${text}`)
+})
+
+test('选项:embedding 开启但配置不全时显示未就绪提示', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) {
+        return embeddingReadResponse({
+          editable: { embeddingBaseUrl: '' },
+          top: { embeddingReady: false, embeddingReason: '缺少服务地址(baseUrl)' },
+        })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+  const tree = React.render(section.Component({ close() {} }))
+  const text = textOf(tree)
+  assert.ok(text.includes('已开启但还没配好'), text)
+  assert.ok(text.includes('缺少服务地址'), '要带上具体缺什么')
+})
+
+test('选项:相邻输入框快速失焦时两次保存都发出,第二次带上第一次的新 revision', async () => {
+  const writes = []
+  let releaseFirst
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve
+  })
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse({ top: { revision: 7 } })
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        if (writes.length === 1) await firstGate
+        return embeddingReadResponse({
+          editable: { ...body.patch },
+          top: { revision: (writes.length === 1 ? 8 : 9) },
+        })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const baseInput = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingBaseUrl')[0]
+  baseInput.props.onChange({ target: { value: 'https://new.example.com/v1' } })
+  await new Promise((r) => setTimeout(r, 5))
+  tree = React.render(section.Component({ close() {} }))
+  find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingBaseUrl')[0].props.onBlur({
+    target: { value: 'https://new.example.com/v1' },
+  })
+  await new Promise((r) => setTimeout(r, 5))
+
+  // 第一个保存还在飞时,输入另一个字段并失焦
+  tree = React.render(section.Component({ close() {} }))
+  const modelInput = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingModel')[0]
+  modelInput.props.onChange({ target: { value: 'embed-v2' } })
+  await new Promise((r) => setTimeout(r, 5))
+  tree = React.render(section.Component({ close() {} }))
+  find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingModel')[0].props.onBlur({
+    target: { value: 'embed-v2' },
+  })
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(writes.length, 1, '第一次保存没回来前,第二次应该排队而不是被丢掉或并发')
+
+  releaseFirst()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(writes.length, 2, '排队的第二次保存要接着发出')
+  assert.deepEqual(writes[0].patch, { embeddingBaseUrl: 'https://new.example.com/v1' })
+  assert.deepEqual(writes[1].patch, { embeddingModel: 'embed-v2' })
+  assert.equal(writes[0].revision, 7)
+  assert.equal(writes[1].revision, 8, '第二次保存要用第一次响应带回的新 revision')
+})
+
+test('选项:保存未落完时连点测试连接会等保存完成,且只发起一次测试请求', async () => {
+  const events = []
+  let testCalls = 0
+  let releaseWrite
+  const writeGate = new Promise((resolve) => {
+    releaseWrite = resolve
+  })
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) return embeddingReadResponse({ top: { revision: 1 } })
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        events.push('write')
+        await writeGate
+        return embeddingReadResponse({ editable: { ...body.patch }, top: { revision: 2 } })
+      }
+      if (url.includes('/embedding/test')) {
+        testCalls += 1
+        events.push('test')
+        return jsonResponse(200, { ok: true, model: 'embed-v1', dim: 1536, latencyMs: 50, apiKeySource: 'config' })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+
+  let tree = React.render(section.Component({ close() {} }))
+  const baseInput = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingBaseUrl')[0]
+  baseInput.props.onChange({ target: { value: 'https://slow.example.com/v1' } })
+  await new Promise((r) => setTimeout(r, 5))
+  tree = React.render(section.Component({ close() {} }))
+  find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingBaseUrl')[0].props.onBlur({
+    target: { value: 'https://slow.example.com/v1' },
+  })
+
+  const btn = find(tree, (n) => n.props && n.props['data-action'] === 'embedding-test')[0]
+  const p1 = btn.props.onClick()
+  const p2 = btn.props.onClick()
+  await new Promise((r) => setTimeout(r, 10))
+  assert.equal(testCalls, 0, '保存还没落完时不该先测量')
+
+  releaseWrite()
+  await Promise.all([p1, p2])
+  await new Promise((r) => setTimeout(r, 15))
+  assert.equal(testCalls, 1, '连点也只发起一次测试')
+  assert.deepEqual(events, ['write', 'test'], '先保存完再测试')
+})
+
+test('选项:显示最近一次请求错误与冷却提示', async () => {
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url) => {
+      if (url.includes('/settings/read')) {
+        return embeddingReadResponse({
+          top: {
+            embeddingLastError: { message: 'HTTP 401: invalid api key', at: 1_700_000_000_000 },
+            embeddingCoolingDown: true,
+          },
+        })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+  const text = textOf(React.render(section.Component({ close() {} })))
+  assert.ok(text.includes('最近一次请求出错'), text)
+  assert.ok(text.includes('HTTP 401: invalid api key'), '要带上具体错误原因')
+  assert.ok(text.includes('当前处于失败冷却期'), '冷却期要有单独提示')
+})
+
+test('选项:数字输入框清空后失焦不会把阈值存成 0,而是回读', async () => {
+  const writes = []
+  let reads = 0
+  const { mod, log, React } = loadBundle({
+    fetchImpl: async (url, init) => {
+      if (url.includes('/settings/read')) {
+        reads += 1
+        return embeddingReadResponse()
+      }
+      if (url.includes('/settings/write')) {
+        const body = JSON.parse(init.body)
+        writes.push(body)
+        return embeddingReadResponse({ editable: { ...body.patch }, top: { revision: 1 } })
+      }
+      if (url.includes('/settings/models')) return settingsModelsResponse()
+      return jsonResponse(200, { ok: true, rows: [], stats: {}, generations: [] })
+    },
+  })
+  const { ctx } = makeCtx(log)
+  mod.apply(ctx)
+  const section = log.registered.find((r) => r.opts.name === 'settings.section')
+  React.render(section.Component({ close() {} }))
+  React.flushEffects()
+  await new Promise((r) => setTimeout(r, 15))
+  const readsBefore = reads
+
+  const tree = React.render(section.Component({ close() {} }))
+  const input = find(tree, (n) => n.type === 'input' && n.props['data-key'] === 'embeddingMinScore')[0]
+  input.props.onBlur({ target: { value: '' } })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(writes.length, 0, '空值不能当成 0 存进去')
+  assert.ok(reads > readsBefore, '清空后要回读服务端值')
 })

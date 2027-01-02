@@ -38,7 +38,7 @@ function makeCtx() {
       update: (k, fn) => map.set(k, fn(map.get(k))),
     }
   }
-  const tables = { raw: makeKvTable(), organized: makeKvTable(), archive: makeKvTable() }
+  const tables = { raw: makeKvTable(), organized: makeKvTable(), archive: makeKvTable(), embeddings: makeKvTable() }
   const globalState = { lastOrganizedAt: 0, organizationGenerations: [] }
   /** 记录 ctx.inject 的声明,用来断言界面层是「等依赖」而不是「开机时 if 一下」 */
   const injected = []
@@ -1162,4 +1162,200 @@ test('工具不可见时:增量提示和自动召回文案也不提 memory_searc
   const hintText = second.messages[0].content[0].text
   assert.ok(!hintText.includes('memory_search'), `增量提示不该提不可见的工具: ${hintText}`)
   assert.ok(hintText.includes('以当前对话为准'), hintText)
+})
+
+// ---------- Embedding 语义召回(0.4.2) ----------
+
+/** 临时替换 globalThis.fetch 跑一段异步逻辑,结束后恢复。 */
+async function withFetch(impl, fn) {
+  const original = globalThis.fetch
+  globalThis.fetch = impl
+  try {
+    return await fn()
+  } finally {
+    globalThis.fetch = original
+  }
+}
+
+/** 按文本查表返回向量的假 embedding 服务,记录调用次数。 */
+function vectorFetch(map, calls = []) {
+  const impl = async (url, init) => {
+    const body = JSON.parse(init.body)
+    const inputs = Array.isArray(body.input) ? body.input : [body.input]
+    calls.push({ url, body })
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          data: inputs.map((text, index) => {
+            const vec = map[text]
+            if (!vec) throw new Error(`测试没有为文本准备向量: ${text}`)
+            return { index, embedding: vec }
+          }),
+        }
+      },
+      async text() {
+        return ''
+      },
+    }
+  }
+  impl.calls = calls
+  return impl
+}
+
+const EMBED_CFG = {
+  embeddingEnabled: true,
+  embeddingBaseUrl: 'https://api.example.com/v1',
+  embeddingModel: 'embed-v1',
+  embeddingApiKey: '',
+  embeddingMinScore: 0.45,
+}
+
+/**
+ * 冷缓存时第一次召回会先用词法兜底、同时在后台补算向量。先用一条无关
+ * 消息把那轮补算触发并等它落完,再跑真正要验证的召回。
+ */
+async function warmEmbeddingCache(h, fetchImpl) {
+  await withFetch(fetchImpl, () =>
+    runRecall(h, { session: 'embed-warm', messages: [userMessage('今天下午要开会吗')] }),
+  )
+  await new Promise((r) => setTimeout(r, 30))
+}
+
+test('自动召回开启 embedding 时按向量补条目,不再只认字面', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120, ...EMBED_CFG })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '小蓝是家里那只布偶猫', 'rule', { id: 'target' })
+  const section = await assembleText(h, 'embed-recall')
+  assert.ok(!section.includes('布偶猫'), '前提:target 没进首轮注入')
+
+  const calls = []
+  const fetchImpl = vectorFetch(
+    { '喵星人叫什么名字': [1, 0], '小蓝是家里那只布偶猫': [0.99, 0.1], [FILLER_TEXT]: [0, 1] },
+    calls,
+  )
+  await warmEmbeddingCache(h, fetchImpl)
+  const out = await withFetch(fetchImpl, () =>
+    runRecall(h, { session: 'embed-recall', messages: [userMessage('喵星人叫什么名字')] }),
+  )
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1, '应当补一条召回消息')
+  const text = injected[0].content[0].text
+  assert.ok(text.includes('小蓝是家里那只布偶猫'), `向量命中的条目要注入: ${text}`)
+  assert.ok(calls.length >= 1, '应当真的调用了 embedding 接口')
+})
+
+test('embedding 判断都不够相关时不再退回词法互补', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120, ...EMBED_CFG })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  const targetText = '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。'
+  seedOrganized(h, targetText, 'rule', { id: 'target' })
+  await assembleText(h, 'embed-nofallback')
+
+  const calls = []
+  // 词法上「图库怎么维护」本该命中 target;向量故意判成完全无关
+  const fetchImpl = vectorFetch(
+    { '图库怎么维护': [0, 1], [targetText]: [1, 0], [FILLER_TEXT]: [0, 1] },
+    calls,
+  )
+  await warmEmbeddingCache(h, fetchImpl)
+  const out = await withFetch(fetchImpl, () =>
+    runRecall(h, { session: 'embed-nofallback', messages: [userMessage('图库怎么维护')] }),
+  )
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 0, '向量已给判断,不该再拿词法补一遍')
+  assert.ok(calls.length >= 1, '向量路径确实跑过')
+})
+
+test('embedding 请求失败时自动召回退回词法检索', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, { autoRecall: true, injectBudgetChars: 120, ...EMBED_CFG })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+  await assembleText(h, 'embed-fallback')
+
+  const failing = async () => {
+    throw new Error('network down')
+  }
+  const out = await withFetch(failing, () =>
+    runRecall(h, { session: 'embed-fallback', messages: [userMessage('图库怎么维护')] }),
+  )
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1, '向量挂了也要靠词法兜底召回')
+  assert.ok(injected[0].content[0].text.includes('meme_update'))
+})
+
+test('embedding 配置不全时直接走词法,不调用 embedding 接口', async () => {
+  const h = makeCtx()
+  plugin.apply(h.ctx, {
+    autoRecall: true,
+    injectBudgetChars: 120,
+    embeddingEnabled: true,
+    embeddingBaseUrl: '',
+    embeddingModel: 'embed-v1',
+  })
+  await new Promise((r) => setImmediate(r))
+
+  seedOrganized(h, FILLER_TEXT, 'user', { id: 'filler' })
+  seedOrganized(h, '图库维护时,meme_update 只修改索引里的分类和描述,不移动磁盘文件。', 'rule', { id: 'target' })
+  await assembleText(h, 'embed-incomplete')
+
+  let called = 0
+  const counting = async () => {
+    called++
+    throw new Error('不该被调用')
+  }
+  const out = await withFetch(counting, () =>
+    runRecall(h, { session: 'embed-incomplete', messages: [userMessage('图库怎么维护')] }),
+  )
+  const injected = out.messages.slice(1).filter((m) => m.source?.kind === plugin.internals.RECALL_KIND)
+  assert.equal(injected.length, 1)
+  assert.equal(called, 0, '配置不完整时 isActive 为假,不该发请求')
+})
+
+test('readConfig 读出 embedding 配置并夹取阈值,默认关闭', () => {
+  const defaults = plugin.readConfig(plugin.Config({}))
+  assert.equal(defaults.embeddingEnabled, false)
+  assert.equal(defaults.embeddingBaseUrl, '')
+  assert.equal(defaults.embeddingModel, '')
+  assert.equal(defaults.embeddingApiKeyRef, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY')
+  assert.equal(defaults.embeddingApiKey, '', '旧明文 Key 字段默认空')
+  assert.equal(defaults.embeddingMinScore, 0.45)
+  assert.equal(defaults.embeddingDedupeMinScore, 0.92)
+  assert.equal(defaults.embeddingTimeoutMs, 10000)
+  assert.equal(defaults.embeddingBatchSize, 16)
+
+  const custom = plugin.readConfig(
+    plugin.Config({
+      embeddingEnabled: true,
+      embeddingBaseUrl: '  https://api.example.com/v1  ',
+      embeddingModel: ' embed-v1 ',
+      embeddingApiKeyRef: 'MY_EMBED_KEY',
+      embeddingMinScore: 9,
+      embeddingDedupeMinScore: -2,
+      embeddingTimeoutMs: 5,
+      embeddingBatchSize: 999,
+    }),
+  )
+  assert.equal(custom.embeddingEnabled, true)
+  assert.equal(custom.embeddingBaseUrl, 'https://api.example.com/v1')
+  assert.equal(custom.embeddingModel, 'embed-v1')
+  assert.equal(custom.embeddingApiKeyRef, 'MY_EMBED_KEY')
+  assert.equal(custom.embeddingApiKey, '')
+  assert.equal(custom.embeddingMinScore, 1)
+  assert.equal(custom.embeddingDedupeMinScore, 0)
+  assert.equal(custom.embeddingTimeoutMs, 1000, '超时下限夹到 1000ms')
+  assert.equal(custom.embeddingBatchSize, 64, '批量上限夹到 64')
+
+  const badRef = plugin.readConfig(plugin.Config({ embeddingApiKeyRef: 'not a ref!' }))
+  assert.equal(badRef.embeddingApiKeyRef, 'DSH_GLOBAL_MEMORY_EMBEDDING_API_KEY', '非法引用名回落默认值')
 })
